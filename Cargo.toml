@@ -1,6 +1,6 @@
 [package]
 name = "chatdesk-web"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2021"
 description = "A tiny Windows shell around chat.google.com: an app window, not a browser."
 
@@ -17,13 +17,20 @@ windows = { version = "0.62", features = [
     "Win32_UI_Shell",
 ] }
 
+[target."cfg(unix)".dependencies]
+flate2 = "1.1.11"
+tar = "0.4.46"
+
 [dependencies]
 anyhow = "1"
 getrandom = "0.3"
 open = "5"
 serde_json = "1.0.154"
+sha2 = "0.10"
 tao = "0.37"
+tempfile = "3.27.0"
 tray-icon = "0.26"
+ureq = "3.5.2"
 wry = "0.57"
 
 [profile.release]

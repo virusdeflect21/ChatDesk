@@ -20,6 +20,8 @@ Close the ChatDesk window to the tray to work in the background.
   chatdesk-cli drive-send CONVERSATION_ID --name "Exact filename" --yes
   chatdesk-cli photo-paste CONVERSATION_ID --file PHOTO --yes
   chatdesk-cli photo-send CONVERSATION_ID --name "Exact filename" --yes
+  chatdesk-cli update --check
+  chatdesk-cli update
   chatdesk-cli --help
   chatdesk-cli --version
 
@@ -86,14 +88,23 @@ async function main() {
     const { positionals: [command, space, ...extra], values } = parseArgs({
         allowPositionals: true,
         options: { help: { type: 'boolean', short: 'h' }, version: { type: 'boolean', short: 'v' },
-            message: { type: 'string', short: 'm' }, name: { type: 'string' }, file: { type: 'string' }, yes: { type: 'boolean' } },
+            message: { type: 'string', short: 'm' }, name: { type: 'string' }, file: { type: 'string' }, check: { type: 'boolean' }, yes: { type: 'boolean' } },
     });
-    if (values.version) {
+    if (values.version || command === 'update') {
         const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
-        console.log(pkg.version);
+        if (values.version) {
+            console.log(pkg.version);
+            return;
+        }
+        if (values.help) { console.log(help); return; }
+        if (space || extra.length || values.message !== undefined || values.name !== undefined ||
+            values.file !== undefined || values.yes !== undefined) throw new Error('Run chatdesk-cli update or update --check.');
+        const { updateCli } = await import('./update.mjs');
+        console.log(JSON.stringify(await updateCli(pkg.version, values.check), null, 2));
         return;
     }
     if (!command || values.help || command === 'help') { console.log(help); return; }
+    if (values.check !== undefined) throw new Error('--check is only for update.');
     const named = ['drive-search', 'drive-pick', 'drive-send', 'photo-send'].includes(command);
     const paste = command === 'photo-paste';
     const needsSpace = named || paste || command === 'open' || command === 'send';

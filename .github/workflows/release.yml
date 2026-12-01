@@ -75,6 +75,7 @@ jobs:
         with:
           node-version: '22'
       - run: npm test
+      - run: cargo test --locked --bin chatdesk-web
       - run: cargo build --release --locked
       - name: Stage desktop build
         shell: bash

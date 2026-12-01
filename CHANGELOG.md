@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.3.2
+
+- ChatDesk checks GitHub Releases on startup and can install the next stable Windows, Linux, or macOS release from Settings. Installation verifies the correct asset and its SHA-256 digest before replacing the app, then restarts it with the existing profile.
+- Added `chatdesk-cli update --check` and `chatdesk-cli update` for checking and installing the latest verified CLI package through npm. CLI updates can run while the desktop app is closed.
+- Added tests covering update selection, checksum failures, archive extraction, and Windows replacement. Install this version manually once to get future in-app updates.
+
 ## v0.3.1
 
 - Added CLI commands for searching and selecting an existing Drive file via Google Chat's native file suggestions, then submitting it with an explicit send command. Review any access prompt in the app.

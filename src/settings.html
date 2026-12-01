@@ -25,8 +25,22 @@ button { padding: .4rem .9rem; } #status { min-height: 1.5em; }
 <label><input type="checkbox" id="cli"> Allow the ChatDesk CLI to access my signed-in session</label>
 <button id="save">Apply settings</button>
 <p id="status" role="status"></p>
+<section aria-labelledby="updates-title">
+    <h2 id="updates-title">Updates</h2>
+    <p id="update-state" role="status"></p>
+    <button id="update-check">Check for updates</button>
+    <button id="update-install" hidden>Install update</button>
+</section>
 <script>
 const el = id => document.getElementById(id);
+window.showUpdate = (version, status, available, busy) => {
+    el('update-state').textContent = 'Installed version ' + version + '. ' + status;
+    el('update-check').disabled = busy;
+    el('update-install').hidden = !available;
+    el('update-install').disabled = busy;
+};
+el('update-check').onclick = () => window.ipc.postMessage('check-update');
+el('update-install').onclick = () => window.ipc.postMessage('install-update');
 const show = () => { el('custom').hidden = el('theme').value !== 'custom'; };
 window.loadSettings = data => {
     for (const key of ['theme', 'memory']) el(key).value = data[key];

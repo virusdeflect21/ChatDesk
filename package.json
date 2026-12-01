@@ -1,6 +1,6 @@
 {
   "name": "chatdesk-cli",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Control the signed-in ChatDesk desktop app from a terminal",
   "license": "MIT",
   "repository": "github:virusdeflect21/ChatDesk",
@@ -9,6 +9,7 @@
   },
   "files": [
     "cli/chatdesk-cli.mjs",
+    "cli/update.mjs",
     "skills.md",
     "CHANGELOG.md",
     ".agents/skills/chatdesk-cli/SKILL.md"

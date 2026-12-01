@@ -22,6 +22,17 @@ Download your platform's build from [GitHub Releases](https://github.com/virusde
 
 Run the Windows executable directly. On Linux or macOS, extract the archive with `tar -xzf <downloaded-file>` and run `./chatdesk-web`. These binaries are unsigned. Verify the download came from the project's release page if your OS shows a trust prompt. Sign in inside ChatDesk. Replace the old executable when upgrading to keep your existing session and settings.
 
+## Update ChatDesk and the CLI
+
+Install **v0.3.2** manually once to get the built-in updater. Starting with that version, ChatDesk checks for stable GitHub releases on startup. Open **Settings → Updates** and click **Install update** when a new version is available. The app verifies the download, replaces its executable in place, and restarts. Your profile and settings stay in the same data directory. Keep the app in a folder you can write to.
+
+```sh
+chatdesk-cli update --check
+chatdesk-cli update
+```
+
+The first command reports the available release. The second verifies the package and installs it globally through npm. Run the globally installed `chatdesk-cli` on subsequent invocations. If you use a pinned version via npx, change the URL to the new release to run it through npx. Desktop and CLI updates are independent.
+
 ## Using ChatDesk
 
 - Open **Settings** from the tray menu or press **Ctrl+,** on Windows/Linux or **⌘+,** on macOS while the Chat page has focus.
@@ -63,13 +74,13 @@ The CLI needs Node.js 20+, the desktop app running on the same computer, and **A
 Run directly with **npx**:
 
 ```sh
-npx --package=https://github.com/virusdeflect21/ChatDesk/releases/download/v0.3.1/chatdesk-cli-0.3.1.tgz chatdesk-cli --help
+npx --package=https://github.com/virusdeflect21/ChatDesk/releases/download/v0.3.2/chatdesk-cli-0.3.2.tgz chatdesk-cli --help
 ```
 
 Or install globally with **npm**:
 
 ```sh
-npm install -g https://github.com/virusdeflect21/ChatDesk/releases/download/v0.3.1/chatdesk-cli-0.3.1.tgz
+npm install -g https://github.com/virusdeflect21/ChatDesk/releases/download/v0.3.2/chatdesk-cli-0.3.2.tgz
 ```
 
 Then use the CLI:

@@ -8,6 +8,7 @@
 
 mod appearance;
 mod automation;
+mod update;
 
 use serde_json::{json, Value};
 use tao::platform::run_return::EventLoopExtRunReturn;
@@ -333,6 +334,7 @@ static CHAT_LOADED: AtomicBool = AtomicBool::new(false);
 static FOCUSED: AtomicBool = AtomicBool::new(false);
 /// True when the app is exiting only in order to restart itself (Reset App
 /// Data), so main() joins the single-instance thread and respawns afterwards.
+static UPDATE_RESTART: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 static RESTARTING: AtomicBool = AtomicBool::new(false);
 
 /// Preserve WebView2's default isolation and renderer limits.
@@ -484,7 +486,11 @@ enum UserEvent {
     ZoomReset,
     ToggleLaunchAtLogin,
     ToggleStartHidden,
+    OpenUpdates,
     CheckUpdates,
+    UpdateChecked(Result<Option<update::Release>>),
+    InstallUpdate,
+    UpdateStaged(Result<tempfile::NamedTempFile>),
     ResetAppData,
 }
 
@@ -502,6 +508,7 @@ fn main() -> Result<()> {
         return Ok(());
     };
 
+    update::cleanup_previous();
     let settings = Settings::load();
     let cli_token = match automation::new_token() {
         Ok(token) => token,
@@ -613,6 +620,7 @@ fn main() -> Result<()> {
         })
     };
 
+    let _ = proxy.send_event(UserEvent::CheckUpdates);
     let start_hidden = settings.start_hidden && tray.borrow().is_some();
     run(
         event_loop,
@@ -639,9 +647,8 @@ fn main() -> Result<()> {
     let _ = TcpStream::connect(SINGLE_INSTANCE_ADDR);
     let _ = listener_thread.join();
     if RESTARTING.load(Ordering::Acquire) {
-        if let Ok(exe) = std::env::current_exe() {
-            let _ = std::process::Command::new(exe).spawn();
-        }
+        let executable = UPDATE_RESTART.get().cloned().map_or_else(std::env::current_exe, Ok)?;
+        std::process::Command::new(executable).spawn().context("Could not restart ChatDesk. Open it again manually.")?;
     }
 
     Ok(())
@@ -848,11 +855,16 @@ fn settings_window(
         .with_navigation_handler(|url| url == "about:blank" || url.starts_with("data:text/html"))
         .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
         .with_ipc_handler(move |request| {
-            if request.body().len() <= 8192 {
-                if let Ok(data) = serde_json::from_str(request.body()) {
-                    let _ = proxy.send_event(UserEvent::SavePreferences(data));
+            let event = match request.body().as_str() {
+                "check-update" => UserEvent::CheckUpdates,
+                "install-update" => UserEvent::InstallUpdate,
+                body if body.len() <= 8192 => {
+                    let Ok(data) = serde_json::from_str(body) else { return; };
+                    UserEvent::SavePreferences(data)
                 }
-            }
+                _ => return,
+            };
+            let _ = proxy.send_event(event);
         })
         .with_on_page_load_handler(move |event, _| {
             if matches!(event, PageLoadEvent::Finished) {
@@ -874,6 +886,27 @@ fn teardown_delay(settings: &Settings) -> Option<Duration> {
         .and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(DEFAULT_TEARDOWN_SECS);
     Some(Duration::from_secs(secs.min(86_400)))
+}
+
+#[derive(Default)]
+struct UpdatePanel {
+    status: String,
+    release: Option<update::Release>,
+    busy: bool,
+}
+
+impl UpdatePanel {
+    fn render(&self, settings: &Option<(WebView, Window)>) {
+        if let Some((view, _)) = settings {
+            let _ = view.evaluate_script(&format!(
+                "showUpdate({}, {}, {}, {})",
+                json!(env!("CARGO_PKG_VERSION")),
+                json!(self.status),
+                self.release.is_some(),
+                self.busy
+            ));
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -898,6 +931,7 @@ fn run(
     let mut badge_count: u32 = 0;
     let mut last_notification: Option<(String, Instant)> = None;
     let mut preferences_window: Option<(WebView, Window)> = None;
+    let mut updater = UpdatePanel::default();
     let idle_trim_after = Duration::from_secs(IDLE_TRIM_SECS);
     // When the window was closed to the tray (engine shutdown pending).
     let mut hidden_since: Option<Instant> = None;
@@ -1050,7 +1084,10 @@ fn run(
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
                 preferences_window.take();
             }
-            Event::UserEvent(UserEvent::Settings) => {
+            Event::UserEvent(UserEvent::Settings | UserEvent::OpenUpdates) => {
+                if matches!(event, Event::UserEvent(UserEvent::OpenUpdates)) && !updater.busy && updater.release.is_none() {
+                    let _ = engine.proxy.send_event(UserEvent::CheckUpdates);
+                }
                 if let Some((_, window)) = &preferences_window {
                     window.set_focus();
                 } else {
@@ -1063,6 +1100,7 @@ fn run(
             Event::UserEvent(UserEvent::SettingsReady) => {
                 if let Some((view, _)) = &preferences_window {
                     let _ = view.evaluate_script(&format!("loadSettings({})", settings.borrow().preferences));
+                    updater.render(&preferences_window);
                 }
             }
             Event::UserEvent(UserEvent::SavePreferences(data)) => {
@@ -1156,8 +1194,62 @@ fn run(
                 menu.hidden.set_checked(current.start_hidden);
                 let _ = current.save();
             }
-            Event::UserEvent(UserEvent::CheckUpdates) => {
-                let _ = open::that("https://github.com/virusdeflect21/ChatDesk/releases/latest");
+            Event::UserEvent(UserEvent::CheckUpdates) if !updater.busy => {
+                updater.busy = true;
+                updater.release = None;
+                updater.status = "Checking GitHub Releases…".into();
+                updater.render(&preferences_window);
+                let proxy = engine.proxy.clone();
+                thread::spawn(move || {
+                    let _ = proxy.send_event(UserEvent::UpdateChecked(update::check()));
+                });
+            }
+            Event::UserEvent(UserEvent::UpdateChecked(result)) => {
+                updater.busy = false;
+                updater.status = match result {
+                    Ok(Some(release)) => {
+                        let status = format!("ChatDesk v{} is available.", release.version);
+                        updater.release = Some(release);
+                        menu.updates.set_text("Install update…");
+                        status
+                    }
+                    Ok(None) => {
+                        menu.updates.set_text("Check for updates…");
+                        "ChatDesk is up to date.".into()
+                    }
+                    Err(err) => {
+                        menu.updates.set_text("Check for updates…");
+                        format!("{err:#}")
+                    }
+                };
+                updater.render(&preferences_window);
+            }
+            Event::UserEvent(UserEvent::InstallUpdate) if !updater.busy => {
+                if let Some(release) = updater.release.clone() {
+                    updater.busy = true;
+                    updater.status = format!("Downloading and verifying v{}…", release.version);
+                    updater.render(&preferences_window);
+                    let proxy = engine.proxy.clone();
+                    thread::spawn(move || {
+                        let _ = proxy.send_event(UserEvent::UpdateStaged(update::stage(&release)));
+                    });
+                }
+            }
+            Event::UserEvent(UserEvent::UpdateStaged(result)) => {
+                match result.and_then(update::install) {
+                    Ok(exe) => {
+                        let _ = UPDATE_RESTART.set(exe);
+                        RESTARTING.store(true, Ordering::Release);
+                        persist_window_state(&window, &settings);
+                        *control_flow = ControlFlow::Exit;
+                        return;
+                    }
+                    Err(err) => {
+                        updater.busy = false;
+                        updater.status = format!("{err:#}");
+                        updater.render(&preferences_window);
+                    }
+                }
             }
             Event::UserEvent(UserEvent::ResetAppData) => {
                 // Drop the engine, wait for its browser process to release the
@@ -1351,6 +1443,7 @@ fn ico_bytes(rgba: &[u8], size: u32) -> Vec<u8> {
 struct MenuHandles {
     launch: Rc<CheckMenuItem>,
     hidden: Rc<CheckMenuItem>,
+    updates: MenuItem,
 }
 
 fn build_menu(settings: &Settings) -> Result<(Menu, MenuHandles)> {
@@ -1404,7 +1497,7 @@ fn build_menu(settings: &Settings) -> Result<(Menu, MenuHandles)> {
         &PredefinedMenuItem::separator(),
         &quit,
     ])?;
-    Ok((menu, MenuHandles { launch, hidden }))
+    Ok((menu, MenuHandles { launch, hidden, updates }))
 }
 
 /// Wires the tray menu and click handlers to the event loop.
@@ -1423,7 +1516,7 @@ fn install_tray_handlers(proxy: &EventLoopProxy<UserEvent>) {
             "zoomreset" => UserEvent::ZoomReset,
             "autolaunch" => UserEvent::ToggleLaunchAtLogin,
             "starthidden" => UserEvent::ToggleStartHidden,
-            "updates" => UserEvent::CheckUpdates,
+            "updates" => UserEvent::OpenUpdates,
             "reset" => UserEvent::ResetAppData,
             "browser" => UserEvent::OpenChat,
             "quit" => UserEvent::Quit,

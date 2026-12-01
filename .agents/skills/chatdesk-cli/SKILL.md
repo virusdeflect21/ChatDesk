@@ -10,7 +10,7 @@ Run commands on the same computer and under the same OS account as the running C
 Use `chatdesk-cli` if installed. With Node.js 20+ and npm, the GitHub release also works without a global install:
 
 ```sh
-npx --yes --package=https://github.com/virusdeflect21/ChatDesk/releases/download/v0.3.1/chatdesk-cli-0.3.1.tgz chatdesk-cli status
+npx --yes --package=https://github.com/virusdeflect21/ChatDesk/releases/download/v0.3.2/chatdesk-cli-0.3.2.tgz chatdesk-cli status
 ```
 
 Replace `status` with the command and arguments below. Commands return JSON and exit nonzero on errors.
