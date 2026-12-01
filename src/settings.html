@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>ChatDesk Settings</title>
+<style>
+:root { color-scheme: light dark; font: 16px system-ui; }
+body { max-width: 36rem; margin: 2rem auto; padding: 0 1rem; }
+label, small { display: block; margin: .65rem 0; }
+select, input, textarea, button { font: inherit; }
+textarea { width: 100%; min-height: 12rem; box-sizing: border-box; font: .9rem monospace; }
+button { padding: .4rem .9rem; } #status { min-height: 1.5em; }
+</style>
+<h1>ChatDesk Settings</h1>
+<label>Theme <select id="theme"><option value="google">Google Chat</option><option value="ascii">ASCII Heaven</option><option value="sunset">Shiny Sunset</option><option value="custom">Custom</option></select></label>
+<section id="custom" hidden>
+    <label>Import a theme <input id="file" type="file"></label>
+    <label>Theme JSON <textarea id="source" spellcheck="false" aria-describedby="schema"></textarea></label>
+    <small id="schema">Use #RRGGBB colors for background, surface, text and accent. Optional art supports up to 480 printable ASCII characters.</small>
+</section>
+<label><input type="checkbox" id="compact"> Compact Chat layout</label>
+<label>Memory <select id="memory"><option value="balanced">Balanced</option><option value="sleep">Sleep after 30 seconds in tray</option></select></label>
+<small>Sleep pauses background notifications until ChatDesk or the CLI wakes Chat.</small>
+<label><input type="checkbox" id="cli"> Allow the ChatDesk CLI to access my signed-in session</label>
+<button id="save">Apply settings</button>
+<p id="status" role="status"></p>
+<script>
+const el = id => document.getElementById(id);
+const show = () => { el('custom').hidden = el('theme').value !== 'custom'; };
+window.loadSettings = data => {
+    for (const key of ['theme', 'memory']) el(key).value = data[key];
+    for (const key of ['compact', 'cli']) el(key).checked = data[key];
+    el('source').value = JSON.stringify(data.custom, null, 2);
+    show();
+};
+el('theme').onchange = show;
+el('file').onchange = async event => {
+    const file = event.target.files[0];
+    if (!file) return;
+    if (file.size > 8192) { el('status').textContent = 'Use a theme file under 8 KiB.'; return; }
+    try { el('source').value = await file.text(); }
+    catch { el('status').textContent = 'Could not open this file.'; }
+};
+el('save').onclick = () => {
+    try {
+        const data = { theme: el('theme').value, memory: el('memory').value,
+            compact: el('compact').checked, cli: el('cli').checked };
+        if (data.theme === 'custom') data.custom = JSON.parse(el('source').value);
+        window.ipc.postMessage(JSON.stringify(data));
+    } catch { el('status').textContent = 'Enter valid JSON to use a custom theme.'; }
+};
+</script>

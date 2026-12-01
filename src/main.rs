@@ -1,10 +1,16 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-//! ChatDesk Web — a wry-based Google Chat shell for Windows.
+//! ChatDesk — a native webview for Google Chat.
 //!
 //! Loads chat.google.com directly in a wry webview, keeps a tray icon with an
 //! unread badge, surfaces page notifications as tray balloons, and enforces a
 //! single-instance lock. Everything that can live in Rust does.
+
+mod appearance;
+mod automation;
+
+use serde_json::{json, Value};
+use tao::platform::run_return::EventLoopExtRunReturn;
 
 use std::{
     cell::RefCell,
@@ -23,30 +29,30 @@ use std::{
 include!(concat!(env!("OUT_DIR"), "/icon_data.rs"));
 
 use anyhow::{Context, Result};
+#[cfg(windows)]
+use std::ffi::c_void;
+#[cfg(windows)]
+use tao::platform::windows::WindowExtWindows;
 use tao::{
     dpi::LogicalSize,
     event::{Event, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy},
     window::{Icon, Window, WindowBuilder},
 };
-#[cfg(windows)]
-use tao::platform::windows::WindowExtWindows;
 use tray_icon::{
     menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem},
     MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
 };
-use wry::{
-    NewWindowResponse, PageLoadEvent, PermissionKind, PermissionResponse, WebContext, WebView,
-    WebViewBuilder,
-};
-#[cfg(windows)]
-use wry::{MemoryUsageLevel, Theme, WebViewBuilderExtWindows, WebViewExtWindows};
-#[cfg(windows)]
-use std::ffi::c_void;
 #[cfg(windows)]
 use windows::Win32::Foundation::HWND;
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::HICON;
+#[cfg(windows)]
+use wry::{MemoryUsageLevel, Theme, WebViewBuilderExtWindows, WebViewExtWindows};
+use wry::{
+    NewWindowResponse, PageLoadEvent, PermissionKind, PermissionResponse, WebContext, WebView,
+    WebViewBuilder,
+};
 
 const APP_NAME: &str = "ChatDesk Web";
 const START_URL: &str = "https://chat.google.com";
@@ -72,6 +78,7 @@ struct Settings {
     win_w: u32,
     win_h: u32,
     maximized: bool,
+    preferences: Value,
 }
 
 impl Default for Settings {
@@ -85,6 +92,7 @@ impl Default for Settings {
             win_w: 0,
             win_h: 0,
             maximized: false,
+            preferences: json!({"theme":"google","memory":"balanced","compact":true,"cli":false,"custom":appearance::defaults()}),
         }
     }
 }
@@ -105,7 +113,9 @@ impl Settings {
                 "start_hidden" => settings.start_hidden = value == "1",
                 "zoom" => {
                     if let Ok(zoom) = value.parse::<f64>() {
-                        settings.zoom = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+                        if zoom.is_finite() {
+                            settings.zoom = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+                        }
                     }
                 }
                 "win_x" => settings.win_x = value.parse().unwrap_or(i32::MIN),
@@ -113,15 +123,53 @@ impl Settings {
                 "win_w" => settings.win_w = value.parse().unwrap_or(0),
                 "win_h" => settings.win_h = value.parse().unwrap_or(0),
                 "maximized" => settings.maximized = value == "1",
+                "preferences" => {
+                    if let Ok(data) = serde_json::from_str(value) {
+                        settings.update_preferences(data);
+                    }
+                }
                 _ => {}
             }
         }
         settings
     }
 
-    fn save(&self) {
+    fn update_preferences(&mut self, data: Value) -> bool {
+        let theme = data["theme"].as_str();
+        let memory = data["memory"].as_str();
+        if !matches!(theme, Some("google" | "ascii" | "sunset" | "custom"))
+            || !matches!(memory, Some("balanced" | "sleep"))
+            || !data["cli"].is_boolean()
+            || !data["compact"].is_boolean()
+            || (theme == Some("custom") && !appearance::valid(&data["custom"]))
+        {
+            return false;
+        }
+        let mut custom = self.preferences["custom"].clone();
+        if appearance::valid(&data["custom"]) {
+            custom = json!({
+                "background": data["custom"]["background"], "surface": data["custom"]["surface"],
+                "text": data["custom"]["text"], "accent": data["custom"]["accent"],
+                "art": data["custom"]["art"].as_str().unwrap_or("")
+            });
+        }
+        self.preferences = json!({
+            "theme": theme, "memory": memory, "cli": data["cli"], "compact": data["compact"], "custom": custom
+        });
+        true
+    }
+
+    fn apply_appearance(&self, webview: &WebView) {
+        let _ = webview.evaluate_script(&appearance::script(
+            self.preferences["theme"].as_str().unwrap_or("google"),
+            &self.preferences["custom"],
+            self.preferences["compact"].as_bool().unwrap_or(true),
+        ));
+    }
+
+    fn save(&self) -> std::io::Result<()> {
         let text = format!(
-            "launch_at_login={}\nstart_hidden={}\nzoom={}\nwin_x={}\nwin_y={}\nwin_w={}\nwin_h={}\nmaximized={}\n",
+            "launch_at_login={}\nstart_hidden={}\nzoom={}\nwin_x={}\nwin_y={}\nwin_w={}\nwin_h={}\nmaximized={}\npreferences={}\n",
             self.launch_at_login as u8,
             self.start_hidden as u8,
             self.zoom,
@@ -130,11 +178,12 @@ impl Settings {
             self.win_w,
             self.win_h,
             self.maximized as u8,
+            self.preferences,
         );
         if let Some(dir) = settings_path().parent() {
-            let _ = fs::create_dir_all(dir);
+            fs::create_dir_all(dir)?;
         }
-        let _ = fs::write(settings_path(), text);
+        fs::write(settings_path(), text)
     }
 }
 
@@ -190,7 +239,9 @@ fn set_launch_at_login(on: bool) {
                     .join(".config")
             })
             .join("autostart");
-        let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
+        let exe = std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
         (
             dir.join("chatdesk.desktop"),
             format!("[Desktop Entry]\nType=Application\nName=ChatDesk\nExec={exe}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"),
@@ -203,7 +254,9 @@ fn set_launch_at_login(on: bool) {
             .unwrap_or_else(std::env::temp_dir)
             .join("Library")
             .join("LaunchAgents");
-        let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
+        let exe = std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
         (
             dir.join("com.chatdesk.web.plist"),
             format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Label</key><string>com.chatdesk.web</string><key>ProgramArguments</key><array><string>{exe}</string></array><key>RunAtLoad</key><true/></dict></plist>\n"),
@@ -228,9 +281,8 @@ fn set_launch_at_login(on: bool) {
         HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ,
     };
 
-    let wide = |value: &str| -> Vec<u16> {
-        value.encode_utf16().chain(std::iter::once(0)).collect()
-    };
+    let wide =
+        |value: &str| -> Vec<u16> { value.encode_utf16().chain(std::iter::once(0)).collect() };
 
     unsafe {
         let mut key = HKEY::default();
@@ -247,7 +299,8 @@ fn set_launch_at_login(on: bool) {
             .is_ok()
             {
                 let bytes = wide(&command);
-                let bytes = std::slice::from_raw_parts(bytes.as_ptr() as *const u8, bytes.len() * 2);
+                let bytes =
+                    std::slice::from_raw_parts(bytes.as_ptr() as *const u8, bytes.len() * 2);
                 let _ = RegSetValueExW(
                     key,
                     &HSTRING::from(RUN_VALUE_NAME),
@@ -273,6 +326,7 @@ fn set_launch_at_login(on: bool) {
 }
 
 /// True once the chat page has finished loading.
+static CLI_ENABLED: AtomicBool = AtomicBool::new(false);
 static CHAT_LOADED: AtomicBool = AtomicBool::new(false);
 /// True while the window is in the foreground, so we never balloon messages the
 /// user is already looking at.
@@ -281,76 +335,17 @@ static FOCUSED: AtomicBool = AtomicBool::new(false);
 /// Data), so main() joins the single-instance thread and respawns afterwards.
 static RESTARTING: AtomicBool = AtomicBool::new(false);
 
-/// Chromium flags tuned for the smallest footprint that still runs Google Chat.
-///
-/// * One renderer, no site isolation and no spare renderer: chat.google.com
-///   embeds several cross-origin frames, and with isolation every one of them
-///   becomes its own ~80 MB renderer process.
-/// * GPU and network services run inside the browser process instead of
-///   separate utility processes.
-/// * Background throttling is left ON so a minimized window gets cheap.
-/// * wry's default flags (mini menu / SmartScreen off) are replaced by
-///   anything passed here, so they are repeated in the one --disable-features.
-#[cfg(windows)]
-const BROWSER_ARGS: &str = "--no-first-run \
---no-default-browser-check \
---in-process-gpu \
---process-per-site \
---renderer-process-limit=1 \
---disable-site-isolation-trials \
---enable-low-end-device-mode \
---disable-background-networking \
---disable-component-update \
---disable-breakpad \
---disable-extensions \
---disable-sync \
---disable-translate \
---disable-default-apps \
---disable-domain-reliability \
---disable-client-side-phishing-detection \
---disable-gpu-shader-disk-cache \
---metrics-recording-only \
---no-pings \
---autoplay-policy=no-user-gesture-required \
---disk-cache-size=8388608 \
---media-cache-size=2097152 \
---enable-features=NetworkServiceInProcess,NetworkServiceInProcess2 \
---disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,site-per-process,IsolateOrigins,\
-SpareRendererForSitePerProcess,BackForwardCache,OptimizationHints,OptimizationGuideModelDownloading,\
-MediaRouter,Translate,AutofillServerCommunication,InterestFeedContentSuggestions,\
-CertificateTransparencyComponentUpdater,msEdgeShoppingUI,msEdgeCollections,msImplicitSignin,\
-msDiagnosticDataForceEnabled,msAutofillEdgeServiceCommunication,WebRtcAllowInputVolumeAdjustment";
-
-/// V8 tuning. `--lite-mode` runs JS in the interpreter only (no optimizing
-/// JIT, no feedback vectors): the chat renderer drops ~20-50 MB, and Google
-/// Chat stays responsive because it is mostly idle. `CHATDESK_WEB_FULL_JIT=1`
-/// turns the JIT back on for maximum JS speed.
-#[cfg(windows)]
-const JS_FLAGS: &str =
-    "--optimize-for-size,--max-old-space-size=96,--max-semi-space-size=1,--stack-size=1048576";
-
+/// Preserve WebView2's default isolation and renderer limits.
 #[cfg(windows)]
 fn browser_args() -> String {
-    let full_jit = std::env::var_os("CHATDESK_WEB_FULL_JIT").is_some_and(|v| v != "0");
-    let lite = if full_jit { "" } else { "--lite-mode," };
-    let mut args = format!("{BROWSER_ARGS} --js-flags={lite}{JS_FLAGS}");
-    // Opt-in software rendering: no GPU context at all, a little less RAM,
-    // at the cost of scroll smoothness.
+    let mut args = "--no-first-run --disable-features=msWebOOUI,msPdfOOUI".to_owned();
     if std::env::var_os("CHATDESK_WEB_SOFTWARE_RENDERING").is_some_and(|v| v != "0") {
-        args.push_str(" --disable-gpu --disable-gpu-compositing");
+        args.push_str(" --disable-gpu");
     }
     args
 }
 
-/// Passive (tray) mode keeps the page running so messages still raise tray
-/// balloons, but pushes the whole WebView2 tree's memory back to Windows right
-/// away and again every `HIDDEN_TRIM_SECS` while hidden.
-///
-/// `CHATDESK_WEB_DEEP_SLEEP=1` instead shuts the engine down entirely after
-/// `CHATDESK_WEB_TEARDOWN_SECS` (default 30) in the tray: ~3 MB, but no
-/// messages until the window is reopened.
 const DEFAULT_TEARDOWN_SECS: u64 = 30;
-const HIDDEN_TRIM_SECS: u64 = 20;
 
 /// Google Chat re-raises notifications for already-pending messages right
 /// after it loads. Anything arriving this soon after a load is not ballooned.
@@ -368,7 +363,14 @@ const EDGE_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537
 /// is the primary path.
 const PAGE_BRIDGE: &str = r#"
 (function () {
+    if (window !== window.top || location.origin !== "https://chat.google.com") return;
     var post = function (s) { try { window.ipc.postMessage(s); } catch (e) {} };
+    document.addEventListener('keydown', function (event) {
+        if ((event.ctrlKey || event.metaKey) && event.key === ',') {
+            event.preventDefault();
+            post('settings');
+        }
+    }, true);
     var clean = function (v) {
         return String(v == null ? '' : v).replace(/[\t\r\n]+/g, ' ').slice(0, 200);
     };
@@ -428,16 +430,15 @@ const PAGE_BRIDGE: &str = r#"
         if (skippedHome) {
             return true;
         }
-        var wanted = ['chats', 'conversations', 'chat', 'chats', 'чати', 'чаты'];
+        var wanted = ['chats', 'conversations', 'chat', 'чати', 'чаты'];
         var nodes = document.querySelectorAll(
-            '[role="tab"], [role="treeitem"], [role="link"], [role="button"], a'
+            'nav [aria-label], [role="navigation"] [aria-label], [role="tab"][aria-label]'
         );
         for (var i = 0; i < nodes.length; i++) {
             var node = nodes[i];
             var label = (node.getAttribute('aria-label') || '').trim().toLowerCase();
-            var text = (node.textContent || '').trim().toLowerCase();
             for (var k = 0; k < wanted.length; k++) {
-                if (label === wanted[k] || text === wanted[k]) {
+                if (label === wanted[k]) {
                     try {
                         node.click();
                         skippedHome = true;
@@ -451,26 +452,29 @@ const PAGE_BRIDGE: &str = r#"
     var skipTries = 0;
     var skipTimer = setInterval(function () {
         skipTries += 1;
-        if (skipHome() || skipTries > 40) {
+        if (skipHome() || skipTries >= 20) {
             clearInterval(skipTimer);
         }
     }, 400);
 
-    document.addEventListener('DOMContentLoaded', function () {
-        var style = document.createElement('style');
-        style.textContent = 'html, body { background: #202124; } html { overscroll-behavior: none; }';
-        document.head.appendChild(style);
-    });
 })();
 "#;
 
 #[derive(Debug)]
 enum UserEvent {
     Show,
+    Settings,
+    SettingsReady,
+    SavePreferences(Value),
+    Cli(Value, Instant, std::sync::mpsc::SyncSender<Value>),
     OpenChat,
+    OpenInChat(String),
     /// Unread count for the tray badge; 0 clears it.
     Badge(u32),
-    Notify { title: String, body: String },
+    Notify {
+        title: String,
+        body: String,
+    },
     ChatLoaded,
     SelfTest,
     Quit,
@@ -499,6 +503,14 @@ fn main() -> Result<()> {
     };
 
     let settings = Settings::load();
+    let cli_token = match automation::new_token() {
+        Ok(token) => token,
+        Err(err) => {
+            eprintln!("Could not initialize ChatDesk CLI: {err}");
+            String::new()
+        }
+    };
+    CLI_ENABLED.store(settings.preferences["cli"] == true, Ordering::Release);
     set_launch_at_login(settings.launch_at_login);
 
     let profile = profile_dir()?;
@@ -507,6 +519,7 @@ fn main() -> Result<()> {
     let icon = app_icon();
     let window = WindowBuilder::new()
         .with_title(WINDOW_TITLE)
+        .with_visible(!settings.start_hidden)
         .with_inner_size(LogicalSize::new(1180.0, 820.0))
         .with_min_inner_size(LogicalSize::new(760.0, 520.0))
         .with_window_icon(Some(icon))
@@ -521,20 +534,18 @@ fn main() -> Result<()> {
         && settings.win_y != i32::MIN
         && position_on_screen(&window, settings.win_x, settings.win_y)
     {
-        window.set_outer_position(tao::dpi::PhysicalPosition::new(settings.win_x, settings.win_y));
+        window.set_outer_position(tao::dpi::PhysicalPosition::new(
+            settings.win_x,
+            settings.win_y,
+        ));
     }
     if settings.maximized {
         window.set_maximized(true);
     }
 
-
     let normal_tray_icon = tray_icon_image()?;
-    let badge_tray_icon = tray_icon::Icon::from_rgba(
-        ICON_BADGE_32.to_vec(),
-        ICON_SIZE,
-        ICON_SIZE,
-    )
-    .context("invalid badge icon buffer")?;
+    let badge_tray_icon = tray_icon::Icon::from_rgba(ICON_BADGE_32.to_vec(), ICON_SIZE, ICON_SIZE)
+        .context("invalid badge icon buffer")?;
     #[cfg(windows)]
     let taskbar = Taskbar {
         hwnd: HWND(window.hwnd() as *mut std::ffi::c_void),
@@ -549,14 +560,19 @@ fn main() -> Result<()> {
 
     let tray = Rc::new(RefCell::new(None));
     let (menu, menu_handles) = build_menu(&settings)?;
-    *tray.borrow_mut() = Some(
-        TrayIconBuilder::new()
-            .with_icon(normal_tray_icon.clone())
-            .with_tooltip(format!("{APP_NAME} — Google Chat"))
-            .with_menu(Box::new(menu))
-            .with_menu_on_left_click(false)
-            .build()?,
-    );
+    let tray_result = TrayIconBuilder::new()
+        .with_icon(normal_tray_icon.clone())
+        .with_tooltip(format!("{APP_NAME} — Google Chat"))
+        .with_menu(Box::new(menu))
+        .with_menu_on_left_click(false)
+        .build();
+    match tray_result {
+        Ok(icon) => *tray.borrow_mut() = Some(icon),
+        Err(err) => {
+            eprintln!("ChatDesk tray unavailable: {err}");
+            window.set_visible(true);
+        }
+    }
 
     let mut engine = Engine {
         context: WebContext::new(Some(profile)),
@@ -567,15 +583,10 @@ fn main() -> Result<()> {
         zoom: settings.zoom,
     };
 
-    let webview = match engine.build(&window) {
+    let webview = match engine.build(&window, window.is_visible()) {
         Ok(webview) => webview,
         Err(err) => {
-            fatal(&format!(
-                "Microsoft Edge WebView2 could not start.\n\n\
-                 Windows 10/11 normally ships the Evergreen Runtime. Install it from \
-                 https://developer.microsoft.com/microsoft-edge/webview2/ and start ChatDesk again.\n\n\
-                 Details: {err}"
-            ));
+            fatal(&format!("ChatDesk could not start its system webview. See the README for platform dependencies.\n\n{err}"));
             return Ok(());
         }
     };
@@ -591,11 +602,10 @@ fn main() -> Result<()> {
             while !stop.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        drop(stream);
                         if stop.load(Ordering::Acquire) {
                             break;
                         }
-                        let _ = listener_proxy.send_event(UserEvent::Show);
+                        automation::serve(stream, &listener_proxy, &cli_token);
                     }
                     Err(_) => break,
                 }
@@ -603,7 +613,7 @@ fn main() -> Result<()> {
         })
     };
 
-    let start_hidden = settings.start_hidden;
+    let start_hidden = settings.start_hidden && tray.borrow().is_some();
     run(
         event_loop,
         window,
@@ -625,14 +635,15 @@ fn main() -> Result<()> {
         },
     );
 
+    stop_listener.store(true, Ordering::Release);
+    let _ = TcpStream::connect(SINGLE_INSTANCE_ADDR);
+    let _ = listener_thread.join();
     if RESTARTING.load(Ordering::Acquire) {
-        let _ = listener_thread.join();
         if let Ok(exe) = std::env::current_exe() {
             let _ = std::process::Command::new(exe).spawn();
         }
     }
 
-    #[allow(unreachable_code)]
     Ok(())
 }
 
@@ -649,8 +660,10 @@ struct Engine {
 }
 
 impl Engine {
-    fn build(&mut self, window: &Window) -> wry::Result<WebView> {
+    fn build(&mut self, window: &Window, visible: bool) -> anyhow::Result<WebView> {
+        CHAT_LOADED.store(false, Ordering::Release);
         let proxy_for_ipc = self.proxy.clone();
+        let popup_proxy = self.proxy.clone();
         let proxy_for_title = self.proxy.clone();
         let proxy_for_load = self.proxy.clone();
         let downloads = self.downloads.clone();
@@ -660,6 +673,8 @@ impl Engine {
         let builder = WebViewBuilder::new_with_web_context(&mut self.context)
             .with_url(start_url())
             .with_user_agent(EDGE_UA)
+            .with_visible(visible)
+            .with_focused(visible)
             .with_background_color((32, 33, 36, 255))
             .with_devtools(false)
             .with_hotkeys_zoom(false)
@@ -677,19 +692,20 @@ impl Engine {
                     // Any hop off chat.google.com (Docs, Drive, Meet, news,
                     // anything shared in chat) goes to the default browser;
                     // a plain click is enough, no modifier key involved.
-                    let _ = open::that(&url);
+                    open_external(&url);
                     false
                 }
             })
-            .with_new_window_req_handler(|url, _| {
-                if !nav_allowed(&url) {
-                    let _ = open::that(&url);
+            .with_new_window_req_handler(move |url, _| {
+                if nav_allowed(&url) && host_of(&url) == "accounts.google.com" {
+                    return NewWindowResponse::Allow;
                 }
-                if !CHAT_LOADED.load(Ordering::Acquire) && host_of(&url) == "accounts.google.com" {
-                    NewWindowResponse::Allow
+                if url.starts_with("https://chat.google.com/") {
+                    let _ = popup_proxy.send_event(UserEvent::OpenInChat(url));
                 } else {
-                    NewWindowResponse::Deny
+                    open_external(&url);
                 }
+                NewWindowResponse::Deny
             })
             .with_download_started_handler(move |url, path| {
                 if let Some(name) = download_name(&url) {
@@ -706,7 +722,17 @@ impl Engine {
             })
             .with_ipc_handler(move |request| {
                 let body = request.body();
-                if let Some(rest) = body.strip_prefix("notify\t") {
+                if !request
+                    .uri()
+                    .to_string()
+                    .starts_with("https://chat.google.com/")
+                    || body.len() > 1024
+                {
+                    return;
+                }
+                if body == "settings" {
+                    let _ = proxy_for_ipc.send_event(UserEvent::Settings);
+                } else if let Some(rest) = body.strip_prefix("notify\t") {
                     let mut parts = rest.splitn(2, '\t');
                     let title = parts.next().unwrap_or_default().to_string();
                     let text = parts.next().unwrap_or_default().to_string();
@@ -720,6 +746,7 @@ impl Engine {
             })
             .with_on_page_load_handler(move |event, url| {
                 if !matches!(event, PageLoadEvent::Finished) {
+                    CHAT_LOADED.store(false, Ordering::Release);
                     return;
                 }
                 if host_of(&url) == "chat.google.com" {
@@ -746,7 +773,7 @@ impl Engine {
             .with_browser_accelerator_keys(false)
             .with_additional_browser_args(browser_args());
 
-        let webview = builder.build(window)?;
+        let webview = build_webview(builder, window)?;
         let _ = webview.zoom(self.zoom);
         #[cfg(windows)]
         install_native_notification_hook(&webview, self.proxy.clone());
@@ -770,7 +797,7 @@ fn apply_zoom(
 ) {
     let zoom = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
     settings.borrow_mut().zoom = zoom;
-    settings.borrow().save();
+    let _ = settings.borrow().save();
     engine.zoom = zoom;
     if let Some(webview) = webview {
         let _ = webview.zoom(zoom);
@@ -789,24 +816,69 @@ fn persist_window_state(window: &Window, settings: &Rc<RefCell<Settings>>) {
     let size = window.inner_size();
     current.win_w = size.width;
     current.win_h = size.height;
-    current.save();
+    let _ = current.save();
 }
 
-/// `None` (the default) keeps the engine alive in the tray for passive messages.
-fn teardown_delay() -> Option<Duration> {
-    if !std::env::var_os("CHATDESK_WEB_DEEP_SLEEP").is_some_and(|v| v != "0") {
+fn build_webview(builder: WebViewBuilder<'_>, window: &Window) -> Result<WebView> {
+    #[cfg(target_os = "linux")]
+    {
+        use tao::platform::unix::WindowExtUnix;
+        use wry::WebViewBuilderExtUnix;
+        Ok(builder.build_gtk(
+            window
+                .default_vbox()
+                .context("missing GTK window container")?,
+        )?)
+    }
+    #[cfg(not(target_os = "linux"))]
+    Ok(builder.build(window)?)
+}
+
+fn settings_window(
+    target: &tao::event_loop::EventLoopWindowTarget<UserEvent>,
+    proxy: EventLoopProxy<UserEvent>,
+) -> Result<(WebView, Window)> {
+    let window = WindowBuilder::new()
+        .with_title("ChatDesk Settings")
+        .with_inner_size(LogicalSize::new(560.0, 650.0))
+        .build(target)?;
+    let loaded = proxy.clone();
+    let builder = WebViewBuilder::new()
+        .with_html(include_str!("settings.html"))
+        .with_navigation_handler(|url| url == "about:blank" || url.starts_with("data:text/html"))
+        .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
+        .with_ipc_handler(move |request| {
+            if request.body().len() <= 8192 {
+                if let Ok(data) = serde_json::from_str(request.body()) {
+                    let _ = proxy.send_event(UserEvent::SavePreferences(data));
+                }
+            }
+        })
+        .with_on_page_load_handler(move |event, _| {
+            if matches!(event, PageLoadEvent::Finished) {
+                let _ = loaded.send_event(UserEvent::SettingsReady);
+            }
+        });
+    let view = build_webview(builder, &window)?;
+    Ok((view, window))
+}
+
+fn teardown_delay(settings: &Settings) -> Option<Duration> {
+    let sleep = std::env::var_os("CHATDESK_WEB_DEEP_SLEEP")
+        .map_or_else(|| settings.preferences["memory"] == "sleep", |v| v != "0");
+    if !sleep {
         return None;
     }
     let secs = std::env::var("CHATDESK_WEB_TEARDOWN_SECS")
         .ok()
-        .and_then(|v| v.trim().parse().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(DEFAULT_TEARDOWN_SECS);
-    Some(Duration::from_secs(secs))
+    Some(Duration::from_secs(secs.min(86_400)))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run(
-    event_loop: tao::event_loop::EventLoop<UserEvent>,
+    mut event_loop: tao::event_loop::EventLoop<UserEvent>,
     window: Window,
     mut engine: Engine,
     webview: WebView,
@@ -825,7 +897,7 @@ fn run(
     let mut window_painted = false;
     let mut badge_count: u32 = 0;
     let mut last_notification: Option<(String, Instant)> = None;
-    let teardown_after = teardown_delay();
+    let mut preferences_window: Option<(WebView, Window)> = None;
     let idle_trim_after = Duration::from_secs(IDLE_TRIM_SECS);
     // When the window was closed to the tray (engine shutdown pending).
     let mut hidden_since: Option<Instant> = None;
@@ -833,9 +905,6 @@ fn run(
     let mut unfocused_since: Option<Instant> = None;
     // Whether the engine is currently at MemoryUsageLevel::Low.
     let mut trimmed = false;
-    // Last time the hidden engine's working sets were handed back to Windows.
-    let mut last_hidden_trim: Option<Instant> = None;
-    let hidden_trim_every = Duration::from_secs(HIDDEN_TRIM_SECS);
     // When chat.google.com last finished loading (for the notification grace).
     let mut chat_loaded_at: Option<Instant> = None;
 
@@ -844,14 +913,12 @@ fn run(
         if let Some(webview) = &webview {
             let _ = webview.set_visible(false);
             set_engine_memory_level(webview, true);
-            trim_engine(webview);
         }
         trimmed = true;
         hidden_since = Some(Instant::now());
-        last_hidden_trim = Some(Instant::now());
     }
 
-    event_loop.run(move |event, _, control_flow| {
+    event_loop.run_return(move |event, target, control_flow| {
         if !window_painted {
             window_painted = true;
             write_marker(&markers.window, started.elapsed());
@@ -860,8 +927,14 @@ fn run(
         match event {
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
+                window_id,
                 ..
-            } => {
+            } if window_id == window.id() => {
+                if tray.borrow().is_none() {
+                    persist_window_state(&window, &settings);
+                    *control_flow = ControlFlow::Exit;
+                    return;
+                }
                 FOCUSED.store(false, Ordering::Relaxed);
                 persist_window_state(&window, &settings);
                 window.set_visible(false);
@@ -869,17 +942,16 @@ fn run(
                     // Hidden controller: no painting, GPU tiles released.
                     let _ = webview.set_visible(false);
                     set_engine_memory_level(webview, true);
-                    trim_engine(webview);
                 }
                 trimmed = true;
                 unfocused_since = None;
                 hidden_since = Some(Instant::now());
-                last_hidden_trim = Some(Instant::now());
             }
             Event::WindowEvent {
                 event: WindowEvent::Focused(true),
+                window_id,
                 ..
-            } => {
+            } if window_id == window.id() => {
                 FOCUSED.store(true, Ordering::Relaxed);
                 unfocused_since = None;
                 if trimmed {
@@ -895,8 +967,9 @@ fn run(
             }
             Event::WindowEvent {
                 event: WindowEvent::Focused(false),
+                window_id,
                 ..
-            } => {
+            } if window_id == window.id() => {
                 FOCUSED.store(false, Ordering::Relaxed);
                 if hidden_since.is_none() {
                     unfocused_since = Some(Instant::now());
@@ -906,9 +979,8 @@ fn run(
                 FOCUSED.store(true, Ordering::Relaxed);
                 hidden_since = None;
                 unfocused_since = None;
-                last_hidden_trim = None;
                 if webview.is_none() {
-                    match engine.build(&window) {
+                    match engine.build(&window, true) {
                         Ok(rebuilt) => webview = Some(rebuilt),
                         Err(err) => fatal(&format!("Could not restart the web engine: {err}")),
                     }
@@ -971,6 +1043,76 @@ fn run(
             }
             Event::UserEvent(UserEvent::ChatLoaded) => {
                 chat_loaded_at = Some(Instant::now());
+                if let Some(webview) = &webview {
+                    settings.borrow().apply_appearance(webview);
+                }
+            }
+            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
+                preferences_window.take();
+            }
+            Event::UserEvent(UserEvent::Settings) => {
+                if let Some((_, window)) = &preferences_window {
+                    window.set_focus();
+                } else {
+                    match settings_window(target, engine.proxy.clone()) {
+                        Ok(view) => preferences_window = Some(view),
+                        Err(err) => eprintln!("Cannot open ChatDesk Settings: {err}"),
+                    }
+                }
+            }
+            Event::UserEvent(UserEvent::SettingsReady) => {
+                if let Some((view, _)) = &preferences_window {
+                    let _ = view.evaluate_script(&format!("loadSettings({})", settings.borrow().preferences));
+                }
+            }
+            Event::UserEvent(UserEvent::SavePreferences(data)) => {
+                if let Some((view, _)) = &preferences_window {
+                    let mut next = settings.borrow().clone();
+                    let status = if !next.update_preferences(data) {
+                        "Check the selected theme and its colors."
+                    } else if next.save().is_err() {
+                        "Could not save settings."
+                    } else {
+                        CLI_ENABLED.store(next.preferences["cli"] == true, Ordering::Release);
+                        if let Some(webview) = &webview {
+                            next.apply_appearance(webview);
+                        }
+                        *settings.borrow_mut() = next;
+                        "Settings applied."
+                    };
+                    let _ = view.evaluate_script(&format!("el('status').textContent = {}", json!(status)));
+                }
+            }
+            Event::UserEvent(UserEvent::Cli(data, deadline, reply)) => {
+                if Instant::now() >= deadline || !CLI_ENABLED.load(Ordering::Acquire) {
+                    let _ = reply.send(json!({"error":"CLI request expired or is disabled."}));
+                } else if let Some(script) = automation::script(&data) {
+                    if hidden_since.is_some() || !window.is_visible() {
+                        hidden_since = Some(Instant::now());
+                    }
+                    if webview.is_none() {
+                        webview = engine.build(&window, false).ok();
+                    }
+                    if !CHAT_LOADED.load(Ordering::Acquire) {
+                        let _ = reply.send(json!({"error":"Chat is loading or needs sign-in. Run status again after Chat loads."}));
+                    } else if let Some(webview) = &webview {
+                        let callback = reply.clone();
+                        if webview.evaluate_script_with_callback(&script, move |value| {
+                            let result = serde_json::from_str::<Value>(&value).ok().filter(Value::is_object)
+                                .unwrap_or_else(|| json!({"error":"Chat returned no usable result. Check Chat before retrying a send."}));
+                            let _ = callback.send(result);
+                        }).is_err() {
+                            let _ = reply.send(json!({"error":"Could not access the Google Chat window."}));
+                        }
+                    }
+                } else {
+                    let _ = reply.send(json!({"error":"Invalid command, conversation ID, or message."}));
+                }
+            }
+            Event::UserEvent(UserEvent::OpenInChat(url)) => {
+                if let Some(webview) = &webview {
+                    let _ = webview.load_url(&url);
+                }
             }
             Event::UserEvent(UserEvent::SelfTest) => {
                 // Fires a page notification; the injected bridge turns it into an
@@ -1006,13 +1148,13 @@ fn run(
                 current.launch_at_login = !current.launch_at_login;
                 set_launch_at_login(current.launch_at_login);
                 menu.launch.set_checked(current.launch_at_login);
-                current.save();
+                let _ = current.save();
             }
             Event::UserEvent(UserEvent::ToggleStartHidden) => {
                 let mut current = settings.borrow_mut();
                 current.start_hidden = !current.start_hidden;
                 menu.hidden.set_checked(current.start_hidden);
-                current.save();
+                let _ = current.save();
             }
             Event::UserEvent(UserEvent::CheckUpdates) => {
                 let _ = open::that("https://github.com/virusdeflect21/ChatDesk/releases/latest");
@@ -1029,9 +1171,13 @@ fn run(
                 }
                 set_launch_at_login(false);
                 if let Ok(profile) = profile_dir() {
-                    let _ = fs::remove_dir_all(profile);
+                    if let Err(err) = fs::remove_dir_all(profile) {
+                        if err.kind() != std::io::ErrorKind::NotFound {
+                            eprintln!("Could not remove ChatDesk profile: {err}");
+                        }
+                    }
                 }
-                Settings::default().save();
+                let _ = Settings::default().save();
                 // Wake and stop the single-instance listener so the restarted
                 // process can claim the port instead of poking our corpse.
                 RESTARTING.store(true, Ordering::Release);
@@ -1061,7 +1207,6 @@ fn run(
                     trimmed = true;
                     if let Some(webview) = &webview {
                         set_engine_memory_level(webview, true);
-                        trim_engine(webview);
                     }
                 }
             } else {
@@ -1069,29 +1214,17 @@ fn run(
             }
         }
 
-        if let (Some(since), Some(delay)) = (hidden_since, teardown_after) {
+        if let (Some(since), Some(delay)) = (hidden_since, teardown_delay(&settings.borrow())) {
             let due = since + delay;
             if now >= due {
                 hidden_since = None;
+                CHAT_LOADED.store(false, Ordering::Release);
                 if webview.take().is_some() {
                     // Dropping the WebView closes its controller; with no
                     // controller left, the msedgewebview2 process tree exits.
                     #[cfg(windows)]
                     trim_own_working_set();
                 }
-            } else {
-                wake = Some(wake.map_or(due, |w| w.min(due)));
-            }
-        }
-
-        // Passive mode: the page keeps running (and slowly faults pages back in
-        // as messages arrive), so hand its memory back to Windows periodically.
-        if let (Some(last), Some(webview)) = (last_hidden_trim, &webview) {
-            let due = last + hidden_trim_every;
-            if now >= due {
-                trim_engine(webview);
-                last_hidden_trim = Some(now);
-                wake = Some(wake.map_or(now + hidden_trim_every, |w| w.min(now + hidden_trim_every)));
             } else {
                 wake = Some(wake.map_or(due, |w| w.min(due)));
             }
@@ -1141,61 +1274,6 @@ fn trim_own_working_set() {
     }
 }
 
-/// Empties the working set of this webview's whole msedgewebview2 tree (the
-/// browser process and its renderer/utility children) plus our own. The pages
-/// go to the standby list, so the RAM is free for other apps, and anything the
-/// page touches again is faulted back in on demand.
-#[cfg(windows)]
-fn trim_engine(webview: &WebView) {
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
-        TH32CS_SNAPPROCESS,
-    };
-    use windows::Win32::System::Threading::{
-        OpenProcess, SetProcessWorkingSetSize, PROCESS_QUERY_LIMITED_INFORMATION,
-        PROCESS_SET_QUOTA,
-    };
-
-    trim_own_working_set();
-
-    let mut browser_pid = 0u32;
-    if unsafe { webview.webview().BrowserProcessId(&mut browser_pid) }.is_err() || browser_pid == 0 {
-        return;
-    }
-
-    let mut pids = vec![browser_pid];
-    unsafe {
-        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-            return;
-        };
-        let mut entry = PROCESSENTRY32W {
-            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
-        };
-        if Process32FirstW(snapshot, &mut entry).is_ok() {
-            loop {
-                if entry.th32ParentProcessID == browser_pid {
-                    pids.push(entry.th32ProcessID);
-                }
-                if Process32NextW(snapshot, &mut entry).is_err() {
-                    break;
-                }
-            }
-        }
-        let _ = CloseHandle(snapshot);
-
-        for pid in pids {
-            if let Ok(process) =
-                OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
-            {
-                let _ = SetProcessWorkingSetSize(process, usize::MAX, usize::MAX);
-                let _ = CloseHandle(process);
-            }
-        }
-    }
-}
-
 /// Registers a display name and icon for our AppUserModelID. Without this,
 /// Windows has no identity to show on ChatDesk's tray notifications and can
 /// present them under the wrong app.
@@ -1216,7 +1294,8 @@ fn register_app_identity() {
 
     let set = |key: HKEY, name: &HSTRING, value: &str| {
         let wide: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
-        let bytes = unsafe { std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2) };
+        let bytes =
+            unsafe { std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2) };
         unsafe {
             let _ = RegSetValueExW(key, name, None, REG_SZ, Some(bytes));
         }
@@ -1277,6 +1356,7 @@ struct MenuHandles {
 fn build_menu(settings: &Settings) -> Result<(Menu, MenuHandles)> {
     let accel = || None::<tray_icon::menu::accelerator::Accelerator>;
     let show = MenuItem::with_id("show", "Show Google Chat", true, accel());
+    let settings_item = MenuItem::with_id("settings", "Settings", true, accel());
     let back = MenuItem::with_id("back", "Back", true, accel());
     let forward = MenuItem::with_id("fwd", "Forward", true, accel());
     let reload = MenuItem::with_id("reload", "Reload", true, accel());
@@ -1286,7 +1366,7 @@ fn build_menu(settings: &Settings) -> Result<(Menu, MenuHandles)> {
     let zoom_reset = MenuItem::with_id("zoomreset", "Actual size", true, accel());
     let launch = Rc::new(CheckMenuItem::with_id(
         "autolaunch",
-        "Start with Windows",
+        "Start at login",
         true,
         settings.launch_at_login,
         accel(),
@@ -1304,6 +1384,7 @@ fn build_menu(settings: &Settings) -> Result<(Menu, MenuHandles)> {
     let quit = MenuItem::with_id("quit", "Quit ChatDesk", true, accel());
     let menu = Menu::with_items(&[
         &show,
+        &settings_item,
         &PredefinedMenuItem::separator(),
         &back,
         &forward,
@@ -1332,6 +1413,7 @@ fn install_tray_handlers(proxy: &EventLoopProxy<UserEvent>) {
     MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
         let message = match event.id().as_ref() {
             "show" => UserEvent::Show,
+            "settings" => UserEvent::Settings,
             "back" => UserEvent::Nav("history.back()"),
             "fwd" => UserEvent::Nav("history.forward()"),
             "reload" => UserEvent::Nav("location.reload()"),
@@ -1344,7 +1426,8 @@ fn install_tray_handlers(proxy: &EventLoopProxy<UserEvent>) {
             "updates" => UserEvent::CheckUpdates,
             "reset" => UserEvent::ResetAppData,
             "browser" => UserEvent::OpenChat,
-            _ => UserEvent::Quit,
+            "quit" => UserEvent::Quit,
+            _ => return,
         };
         let _ = menu_proxy.send_event(message);
     }));
@@ -1370,7 +1453,9 @@ fn install_tray_handlers(proxy: &EventLoopProxy<UserEvent>) {
 fn install_native_notification_hook(webview: &WebView, proxy: EventLoopProxy<UserEvent>) {
     use windows::core::{Interface, PWSTR};
 
-    let Ok(core) = webview.webview().cast::<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_24>()
+    let Ok(core) = webview
+        .webview()
+        .cast::<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_24>()
     else {
         return;
     };
@@ -1416,7 +1501,6 @@ fn take_wide(value: windows::core::PWSTR) -> String {
     unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(value.0 as *const c_void)) };
     text
 }
-
 
 /// Asks the engine to drop caches (Windows WebView2 memory-usage level).
 #[cfg(windows)]
@@ -1528,7 +1612,10 @@ fn apply_badge(
     if let Some(tray_icon) = tray.borrow().as_ref() {
         let _ = tray_icon.set_icon(Some(icon));
         let _ = tray_icon.set_tooltip(Some(if unread > 0 {
-            format!("{APP_NAME} — {unread} new message{}", if unread == 1 { "" } else { "s" })
+            format!(
+                "{APP_NAME} — {unread} new message{}",
+                if unread == 1 { "" } else { "s" }
+            )
         } else {
             format!("{APP_NAME} — Google Chat")
         }));
@@ -1589,8 +1676,8 @@ fn rgba_to_hicon(rgba: &[u8], size: u32) -> Option<HICON> {
     use std::mem::zeroed;
     use std::slice;
     use windows::Win32::Graphics::Gdi::{
-        CreateBitmap, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, BI_BITFIELDS,
-        BITMAPINFO, BITMAPV5HEADER, DIB_RGB_COLORS, HGDIOBJ,
+        CreateBitmap, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, BITMAPINFO,
+        BITMAPV5HEADER, BI_BITFIELDS, DIB_RGB_COLORS, HGDIOBJ,
     };
     use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, ICONINFO};
 
@@ -1690,7 +1777,10 @@ fn own_tray_hwnd() -> Option<HWND> {
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, GetClassNameW};
 
-    unsafe extern "system" fn callback(hwnd: HWND, lparam: windows::Win32::Foundation::LPARAM) -> windows::core::BOOL {
+    unsafe extern "system" fn callback(
+        hwnd: HWND,
+        lparam: windows::Win32::Foundation::LPARAM,
+    ) -> windows::core::BOOL {
         let found = &mut *(lparam.0 as *mut Option<HWND>);
         let mut buf = [0u16; 64];
         let len = GetClassNameW(hwnd, &mut buf);
@@ -1738,8 +1828,16 @@ fn show_tray_balloon(title: &str, body: &str) -> bool {
         return false;
     };
 
-    let title = if title.trim().is_empty() { "Google Chat" } else { title };
-    let body = if body.trim().is_empty() { "New message" } else { body };
+    let title = if title.trim().is_empty() {
+        "Google Chat"
+    } else {
+        title
+    };
+    let body = if body.trim().is_empty() {
+        "New message"
+    } else {
+        body
+    };
 
     unsafe {
         let mut data = NOTIFYICONDATAW {
@@ -1884,10 +1982,18 @@ fn download_name(url: &str) -> Option<String> {
 }
 
 fn nav_allowed(url: &str) -> bool {
-    matches!(
-        host_of(url).as_str(),
-        "" | "chat.google.com" | "accounts.google.com"
-    )
+    url == "about:blank"
+        || (url.starts_with("https://")
+            && matches!(
+                host_of(url).as_str(),
+                "chat.google.com" | "accounts.google.com"
+            ))
+}
+
+fn open_external(url: &str) {
+    if url.starts_with("https://") || url.starts_with("http://") {
+        let _ = open::that_detached(url);
+    }
 }
 
 fn host_of(url: &str) -> String {
@@ -1930,10 +2036,7 @@ fn fatal(message: &str) {
         core::HSTRING,
         Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK},
     };
-    let _ = fs::write(
-        std::env::temp_dir().join("chatdesk-web-error.txt"),
-        message,
-    );
+    let _ = fs::write(std::env::temp_dir().join("chatdesk-web-error.txt"), message);
     unsafe {
         MessageBoxW(
             None,
@@ -1943,10 +2046,6 @@ fn fatal(message: &str) {
         );
     }
 }
-
-/// On Linux and macOS the webview and the OS manage memory themselves.
-#[cfg(not(windows))]
-fn trim_engine(_webview: &WebView) {}
 
 /// Balloons are a Windows shell feature; other platforms rely on the page's
 /// own desktop notifications.

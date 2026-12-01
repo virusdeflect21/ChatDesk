@@ -1,5 +1,24 @@
 # Changelog
 
+## v0.3.0
+
+### Desktop
+- Added a Settings window with Google Chat, ASCII Heaven, Shiny Sunset, and custom JSON themes. Import a file or edit the theme in the app.
+- Compact layout can hide Home, discovery, and help entries. Chat links reuse the main window, sign-in popups remain available, and external web links open in the system browser.
+- Added an opt-in tray sleep mode on Windows, Linux, and macOS. It releases the webview after 30 seconds and pauses notifications until the next wake. Balanced retains the webview and background notifications.
+- Windows now uses WebView2's normal renderer isolation and JavaScript memory limits. Removed repeated forced working-set trims and the hard V8 heap cap. Linux uses the GTK webview container. ChatDesk can open without a system tray, and Reset app data can return from the event loop to restart the app.
+
+### CLI
+- Added the separate `chatdesk-cli` npm package. List conversations, open a conversation, read rendered messages, and submit text through the signed-in desktop session, including when it is hidden in the tray. Google Chat API credentials are not required.
+- CLI access is off by default. Sending requires the matching open conversation, an empty composer, and explicit confirmation. The CLI reports a submission separately from delivery.
+- Added installation, theme authoring, and troubleshooting instructions to the README and agent guidance in `skills.md`.
+
+### Downloads
+- Windows x64 executable
+- Linux x64 archive
+- macOS Apple silicon archive
+- `chatdesk-cli-0.3.0.tgz` for npm and npx
+
 ## v0.2.3
 
 **New**
