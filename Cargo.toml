@@ -30,7 +30,7 @@ sha2 = "0.10"
 tao = "0.37"
 tempfile = "3.27.0"
 tray-icon = "0.26"
-ureq = "3.5.2"
+ureq = { version = "3.5.2", features = ["platform-verifier", "socks-proxy", "win-system-proxy"] }
 wry = "0.57"
 
 [profile.release]

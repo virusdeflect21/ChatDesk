@@ -45,6 +45,11 @@ fn platform() -> Option<(&'static str, &'static str)> {
 fn agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .https_only(true)
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                .build(),
+        )
         .timeout_global(Some(Duration::from_secs(45)))
         .user_agent(concat!("ChatDesk/", env!("CARGO_PKG_VERSION")))
         .build()
@@ -199,7 +204,9 @@ fn unpack(bytes: &[u8], file: &mut fs::File) -> Result<()> {
 pub fn install(staged: NamedTempFile) -> Result<PathBuf> {
     let exe = std::env::current_exe()?;
     #[cfg(windows)]
-    return install_windows(staged, exe);
+    {
+        install_windows(staged, exe)
+    }
     #[cfg(unix)]
     {
         staged
