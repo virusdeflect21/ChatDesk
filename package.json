@@ -4,8 +4,19 @@
   "description": "Control the signed-in ChatDesk desktop app from a terminal",
   "license": "MIT",
   "repository": "github:virusdeflect21/ChatDesk",
-  "bin": { "chatdesk-cli": "cli/chatdesk-cli.mjs" },
-  "files": ["cli/chatdesk-cli.mjs", "skills.md", "CHANGELOG.md"],
-  "engines": { "node": ">=20" },
-  "scripts": { "test": "node --test cli/*.test.mjs" }
+  "bin": {
+    "chatdesk-cli": "cli/chatdesk-cli.mjs"
+  },
+  "files": [
+    "cli/chatdesk-cli.mjs",
+    "skills.md",
+    "CHANGELOG.md",
+    ".agents/skills/chatdesk-cli/SKILL.md"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test cli/*.test.mjs"
+  }
 }
