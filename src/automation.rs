@@ -36,16 +36,23 @@ pub fn new_token() -> anyhow::Result<String> {
     Ok(token)
 }
 
+// A 4 MiB photo expands to just under 5.6 MiB in JSON's base64 field.
+const MAX_PHOTO_BASE64: usize = (4_usize * 1024 * 1024).div_ceil(3) * 4;
+const MAX_REQUEST: usize = MAX_PHOTO_BASE64 + 16_384;
+
 pub fn serve(mut stream: TcpStream, proxy: &EventLoopProxy<UserEvent>, token: &str) {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
     let mut line = String::new();
-    match BufReader::new(&stream).take(16_385).read_line(&mut line) {
+    match BufReader::new(&stream)
+        .take((MAX_REQUEST + 1) as u64)
+        .read_line(&mut line)
+    {
         Ok(0) => {
             let _ = proxy.send_event(UserEvent::Show);
             return;
         }
-        Ok(1..=16_384) if line.ends_with('\n') => {}
+        Ok(1..=MAX_REQUEST) if line.ends_with('\n') => {}
         _ => return,
     }
     let response = match serde_json::from_str::<Value>(&line) {
@@ -77,6 +84,7 @@ pub fn script(request: &Value) -> Option<String> {
         && space
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    let mut photo = Value::Null;
     match cmd {
         "status" | "list" | "read" => {}
         "open" if valid_space => {}
@@ -86,6 +94,32 @@ pub fn script(request: &Value) -> Option<String> {
                 && !message.trim().is_empty()
                 && message.len() <= 4000
                 && !message.contains(['\r', '\n', '\0']) => {}
+        "drive-search" | "drive-pick" | "drive-send" | "photo-send" | "photo-paste"
+            if valid_space
+                && request["confirm"] == true
+                && !message.trim().is_empty()
+                && message.len() <= 255
+                && !message.contains(['\r', '\n', '\0']) =>
+        {
+            if cmd == "photo-paste" {
+                let bytes = request["photo"]["bytes"].as_str()?;
+                let kind = request["photo"]["type"].as_str()?;
+                if !matches!(
+                    kind,
+                    "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+                ) || message.contains(['/', '\\'])
+                    || bytes.is_empty()
+                    || bytes.len() > MAX_PHOTO_BASE64
+                    || bytes.len() % 4 != 0
+                    || !bytes
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+                {
+                    return None;
+                }
+                photo = json!({"type":kind,"bytes":bytes});
+            }
+        }
         _ => return None,
     }
     let deadline = std::time::SystemTime::now()
@@ -93,7 +127,7 @@ pub fn script(request: &Value) -> Option<String> {
         .ok()?
         .as_millis() as u64
         + 2000;
-    let args = json!([cmd, space, message, deadline]);
+    let args = json!([cmd, space, message, deadline, photo]);
     // Encode data as JSON, then pass only the validated arguments to the page.
     Some(format!("({})(...{args})", include_str!("chat_cli.js")))
 }

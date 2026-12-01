@@ -10,7 +10,7 @@ Run commands on the same computer and under the same OS account as the running C
 Use `chatdesk-cli` if installed. With Node.js 20+ and npm, the GitHub release also works without a global install:
 
 ```sh
-npx --yes --package=https://github.com/virusdeflect21/ChatDesk/releases/download/v0.3.0/chatdesk-cli-0.3.0.tgz chatdesk-cli status
+npx --yes --package=https://github.com/virusdeflect21/ChatDesk/releases/download/v0.3.1/chatdesk-cli-0.3.1.tgz chatdesk-cli status
 ```
 
 Replace `status` with the command and arguments below. Commands return JSON and exit nonzero on errors.
@@ -22,3 +22,8 @@ Replace `status` with the command and arguments below. Commands return JSON and 
 5. A `submitted` result confirms a Send click. Verify delivery in the conversation and report uncertainty if the message cannot be verified. After a timeout or ambiguous result, check the conversation and any draft before attempting another send.
 
 If the expected sidebar, conversation, or composer cannot be identified, ask the user to check the desktop window. Keep the bridge token private.
+
+
+For a native Drive attachment, with the confirmed conversation open, use `drive-search ID --name "Exact filename" --yes`, wait for suggestions, then use `drive-pick` and `drive-send` with the same arguments. If Google asks to grant Drive access, ask the user to review it in ChatDesk. Never click a permissions prompt on their behalf.
+
+For a user-authorized local photo, use `photo-paste ID --file PATH --yes`, wait for the preview, then `photo-send ID --name "Filename.ext" --yes`. Use PNG, JPEG, GIF or WebP up to 4 MiB. If the preview or Drive suggestion cannot be verified, ask the user to check ChatDesk.

@@ -64,3 +64,68 @@ test('CLI parsing requires explicit confirmation before it contacts the app', ()
     assert.equal(result.status, 1);
     assert.match(JSON.parse(result.stderr).error, /--yes/);
 });
+
+test('Drive workflow selects a single exact file from Files and sends a verified chip once', () => {
+    let clicks = 0;
+    const name = 'Plan.pdf';
+    const button = { disabled: true, getClientRects: visible, getAttribute: key => key === 'aria-label' ? 'Send' : null,
+        click() { clicks++; } };
+    const group = { getAttribute: key => key === 'aria-label' ? 'Files' : null };
+    const chip = { textContent: name, getAttribute: () => null, getClientRects: visible };
+    const box = { textContent: '', focus() {}, getClientRects: visible,
+        querySelectorAll: () => button.disabled ? [] : [chip],
+        parentElement: { contains: node => node === button, matches: () => false } };
+    const option = { textContent: name, getAttribute: () => null, getClientRects: visible,
+        closest: selector => selector === '[role="group"]' ? group : null,
+        click() { box.textContent = name; button.disabled = false; } };
+    let options = [option, option];
+    const document = {
+        getElementById: () => null,
+        querySelectorAll(selector) {
+            if (selector.startsWith('a[')) return [];
+            if (selector.startsWith('[contenteditable')) return [box];
+            if (selector.startsWith('button')) return [button];
+            if (selector === '[role="option"]') return options;
+            throw new Error(selector);
+        },
+        execCommand(_, __, text) { box.textContent = text; return true; },
+    };
+    const sandbox = { URL, location, document };
+    const fn = runInNewContext(`(${script})`, sandbox);
+    const call = command => fn(command, 'test123', name, Date.now() + 5000);
+    assert.match(call('drive-send').error, /Start a Drive search/);
+    assert.equal(call('drive-search').searchingDrive, name);
+    assert.match(call('drive-pick').error, /one exact match/);
+    options = [option];
+    assert.equal(call('drive-pick').selectedDriveFile, name);
+    assert.equal(call('drive-send').submitted, 'test123');
+    assert.match(call('drive-send').error, /Start a Drive search/);
+    assert.equal(clicks, 1);
+});
+
+test('photo paste checks the destination and waits for a matching preview before sending', () => {
+    let pasted = null, clicks = 0, preview = null;
+    const button = { get disabled() { return !preview; }, getClientRects: visible,
+        getAttribute: key => key === 'aria-label' ? 'Send' : null, click() { clicks++; } };
+    const container = { contains: node => node === button, matches: () => false,
+        querySelectorAll: () => preview ? [preview] : [] };
+    const box = { parentElement: container, textContent: '', getClientRects: visible,
+        focus() {}, dispatchEvent(event) { pasted = event; } };
+    const document = { querySelectorAll: selector => selector.startsWith('a[') ? []
+        : selector.startsWith('button') ? [button] : [box] };
+    class DataTransfer { items = []; constructor() { this.items.add = value => this.items.push(value); } }
+    class ClipboardEvent { constructor(type, options) { Object.assign(this, { type, ...options }); } }
+    const fn = runInNewContext(`(${script})`, { URL, location, document, atob, File, DataTransfer, ClipboardEvent });
+    const photo = { type: 'image/png', bytes: 'iVBORw==' };
+    const call = (command, id = 'test123') => fn(command, id, 'photo.png', Date.now() + 5000, photo);
+    assert.match(call('photo-paste', 'wrong').error, /differs/);
+    assert.equal(pasted, null);
+    assert.equal(call('photo-paste').photoPasteDispatched, 'photo.png');
+    assert.equal(pasted.type, 'paste');
+    assert.equal(pasted.clipboardData.items[0].type, 'image/png');
+    assert.match(call('photo-send').error, /ready photo preview/);
+    preview = { getAttribute: attr => attr === 'alt' ? 'photo.png' : null, getClientRects: visible };
+    assert.equal(call('photo-send').submitted, 'test123');
+    assert.match(call('photo-send').error, /Paste this photo/);
+    assert.equal(clicks, 1);
+});

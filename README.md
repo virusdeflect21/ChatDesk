@@ -63,13 +63,13 @@ The CLI needs Node.js 20+, the desktop app running on the same computer, and **A
 Run directly with **npx**:
 
 ```sh
-npx --package=https://github.com/virusdeflect21/ChatDesk/releases/download/v0.3.0/chatdesk-cli-0.3.0.tgz chatdesk-cli --help
+npx --package=https://github.com/virusdeflect21/ChatDesk/releases/download/v0.3.1/chatdesk-cli-0.3.1.tgz chatdesk-cli --help
 ```
 
 Or install globally with **npm**:
 
 ```sh
-npm install -g https://github.com/virusdeflect21/ChatDesk/releases/download/v0.3.0/chatdesk-cli-0.3.0.tgz
+npm install -g https://github.com/virusdeflect21/ChatDesk/releases/download/v0.3.1/chatdesk-cli-0.3.1.tgz
 ```
 
 Then use the CLI:
@@ -88,6 +88,27 @@ Use the ID from `list` and verify it in `status` after opening. `read` returns u
 Commands return JSON and failures return a nonzero exit code. The bridge listens on the computer's loopback interface and authenticates with a per-launch token in your ChatDesk data directory. Disable CLI access in Settings to stop accepting commands. Keep the token private and enable the feature only for local agents you trust with your chats.
 
 If `status` reports that Chat is loading, wait a few seconds and retry. If `list` is empty or a command reports an unsupported layout, open ChatDesk and check that you are signed in and the Chats sidebar is expanded. If Google changes its page structure, a selector may need updating. See the [ChatDesk CLI skill](.agents/skills/chatdesk-cli/SKILL.md) for agent usage and send confirmation.
+
+### Attach a Drive file or paste a photo
+
+Open the intended conversation first and verify its ID with `status`. Use the exact Drive filename. The search uses Google Chat's native `@filename` suggestions under **Files**.
+
+```sh
+chatdesk-cli drive-search CONVERSATION_ID --name "Project plan.pdf" --yes
+chatdesk-cli drive-pick CONVERSATION_ID --name "Project plan.pdf" --yes
+chatdesk-cli drive-send CONVERSATION_ID --name "Project plan.pdf" --yes
+```
+
+Wait for the picker before selecting. If Chat prompts about the recipient's Drive access after Send, review the choice in ChatDesk. The CLI does not change Drive permissions.
+
+For a local photo, use PNG, JPEG, GIF or WebP up to 4 MiB:
+
+```sh
+chatdesk-cli photo-paste CONVERSATION_ID --file ./photo.png --yes
+chatdesk-cli photo-send CONVERSATION_ID --name "photo.png" --yes
+```
+
+Allow time for the preview to appear. If Chat rejects the paste event or the preview cannot be identified, use **Upload file** in ChatDesk. Both workflows require a clean composer when starting and verify the draft before clicking Send. Check actual delivery in Chat.
 
 ## Build and test
 

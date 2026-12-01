@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.3.1
+
+- Added CLI commands for searching and selecting an existing Drive file via Google Chat's native file suggestions, then submitting it with an explicit send command. Review any access prompt in the app.
+- Added separate commands to paste a local photo into the Chat composer and submit it once the CLI can verify the preview. Supports PNG, JPEG, GIF and WebP up to 4 MiB.
+- Updated the README and the loadable `chatdesk-cli` skill with the attachment workflows. The release includes updated desktop builds and the npm CLI package.
+
 ## v0.3.0
 
 ### Desktop
