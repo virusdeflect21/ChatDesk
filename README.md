@@ -3,7 +3,7 @@
 
 # ChatDesk
 
-Google Chat in a desktop window, with a tray icon, custom themes, and a local terminal companion.
+Google Chat for **Linux, Windows, and macOS**, with a tray icon, custom themes, and a local terminal companion.
 
 [Downloads](https://github.com/virusdeflect21/ChatDesk/releases/latest) · [Changelog](CHANGELOG.md) · [Agent skill](.agents/skills/chatdesk-cli/SKILL.md)
 </div>
@@ -12,7 +12,7 @@ ChatDesk is an unofficial Rust desktop client that wraps the ordinary Google Cha
 
 ## Install the desktop app
 
-Download your platform's build from [GitHub Releases](https://github.com/virusdeflect21/ChatDesk/releases/latest).
+ChatDesk is available for **Linux (x64), Windows (x64), and macOS (Apple silicon)**. Download your platform's build from [GitHub Releases](https://github.com/virusdeflect21/ChatDesk/releases/latest).
 
 | Platform | Download | Requirements |
 |---|---|---|
