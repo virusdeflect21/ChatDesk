@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.3.3
+
+- Right-click in the Google Chat composer to open the system editing menu for Paste, Cut, Copy, and more.
+- The red unread badge appears on the tray icon and supported app icons. Opening ChatDesk keeps the badge visible while Google Chat still reports unread messages, even if you missed the notification sound.
+
 ## v0.3.2
 
 - ChatDesk checks GitHub Releases on startup and can install the next stable Windows, Linux, or macOS release from Settings. Installation verifies the correct asset and its SHA-256 digest before replacing the app, then restarts it with the existing profile.

@@ -329,9 +329,6 @@ fn set_launch_at_login(on: bool) {
 /// True once the chat page has finished loading.
 static CLI_ENABLED: AtomicBool = AtomicBool::new(false);
 static CHAT_LOADED: AtomicBool = AtomicBool::new(false);
-/// True while the window is in the foreground, so we never balloon messages the
-/// user is already looking at.
-static FOCUSED: AtomicBool = AtomicBool::new(false);
 /// True when the app is exiting only in order to restart itself (Reset App
 /// Data), so main() joins the single-instance thread and respawns afterwards.
 static UPDATE_RESTART: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
@@ -360,107 +357,82 @@ const IDLE_TRIM_SECS: u64 = 15;
 const EDGE_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36 Edg/157.0.0.0";
 
-/// The only JavaScript this app injects. It forwards the badge count and, as a
-/// fallback, page-raised notifications. The native WebView2 notification hook
-/// is the primary path.
-const PAGE_BRIDGE: &str = r#"
-(function () {
-    if (window !== window.top || location.origin !== "https://chat.google.com") return;
-    var post = function (s) { try { window.ipc.postMessage(s); } catch (e) {} };
-    document.addEventListener('keydown', function (event) {
-        if ((event.ctrlKey || event.metaKey) && event.key === ',') {
-            event.preventDefault();
-            post('settings');
-        }
-    }, true);
-    var clean = function (v) {
-        return String(v == null ? '' : v).replace(/[\t\r\n]+/g, ' ').slice(0, 200);
-    };
-    var notify = function (title, options) {
-        post('notify\t' + clean(title) + '\t' + clean(options && options.body));
-    };
+const PAGE_BRIDGE: &str = include_str!("page_bridge.js");
 
-    // Page-raised notifications (fallback when the native hook is unavailable).
-    try {
-        var Orig = window.Notification;
-        if (Orig) {
-            var Patched = function (title, options) {
-                notify(title, options);
-                return new Orig(title, options);
-            };
-            Patched.requestPermission = Orig.requestPermission
-                ? Orig.requestPermission.bind(Orig)
-                : function () { return Promise.resolve('granted'); };
-            try {
-                Object.defineProperty(Patched, 'permission', {
-                    get: function () { return Orig.permission; }
-                });
-            } catch (e) {}
-            Patched.maxActions = Orig.maxActions;
-            window.Notification = Patched;
-        }
-    } catch (e) {}
+#[derive(Debug)]
+enum UnreadUpdate {
+    Title(u32),
+    AppBadge(u32),
+    Notification,
+    AcknowledgeNotification,
+}
 
-    // Service-worker notifications (fallback).
-    try {
-        var SWR = window.ServiceWorkerRegistration;
-        if (SWR && SWR.prototype && SWR.prototype.showNotification) {
-            var origShow = SWR.prototype.showNotification;
-            SWR.prototype.showNotification = function (title, options) {
-                notify(title, options);
-                return origShow.apply(this, arguments);
-            };
-        }
-    } catch (e) {}
+#[derive(Default)]
+struct UnreadBadge {
+    title: u32,
+    app_badge: u32,
+    notification_pending: bool,
+}
 
-    // The standard badging API.
-    try {
-        if (navigator.setAppBadge) {
-            var setAppBadge = navigator.setAppBadge.bind(navigator);
-            navigator.setAppBadge = function (count) {
-                post('unread:' + (count == null ? 1 : count));
-                return setAppBadge.apply(navigator, arguments);
-            };
-        }
-    } catch (e) {}
-
-    // Best effort: skip Google Chat's mostly empty "Home" landing screen
-    // (the pane with its search bar) and open the conversation list
-    // directly. One click per page load, retried while the UI builds.
-    var skippedHome = false;
-    var skipHome = function () {
-        if (skippedHome) {
-            return true;
-        }
-        var wanted = ['chats', 'conversations', 'chat', 'чати', 'чаты'];
-        var nodes = document.querySelectorAll(
-            'nav [aria-label], [role="navigation"] [aria-label], [role="tab"][aria-label]'
-        );
-        for (var i = 0; i < nodes.length; i++) {
-            var node = nodes[i];
-            var label = (node.getAttribute('aria-label') || '').trim().toLowerCase();
-            for (var k = 0; k < wanted.length; k++) {
-                if (label === wanted[k]) {
-                    try {
-                        node.click();
-                        skippedHome = true;
-                        return true;
-                    } catch (e) {}
+impl UnreadBadge {
+    fn update(&mut self, update: UnreadUpdate) {
+        match update {
+            UnreadUpdate::Title(count) => {
+                if self.title > 0 && count == 0 {
+                    self.notification_pending = false;
+                }
+                self.title = count;
+            }
+            UnreadUpdate::AppBadge(count) => {
+                self.app_badge = count;
+                if count == 0 {
+                    self.notification_pending = false;
                 }
             }
+            UnreadUpdate::Notification => self.notification_pending = true,
+            UnreadUpdate::AcknowledgeNotification => self.notification_pending = false,
         }
-        return false;
-    };
-    var skipTries = 0;
-    var skipTimer = setInterval(function () {
-        skipTries += 1;
-        if (skipHome() || skipTries >= 20) {
-            clearInterval(skipTimer);
-        }
-    }, 400);
+    }
 
-})();
-"#;
+    fn count(&self) -> u32 {
+        self.title
+            .max(self.app_badge)
+            .max(u32::from(self.notification_pending))
+            .min(99)
+    }
+}
+
+#[cfg(test)]
+mod unread_badge_tests {
+    use super::{UnreadBadge, UnreadUpdate::*};
+
+    #[test]
+    fn focusing_keeps_reported_unread_until_chat_clears_it() {
+        let mut badge = UnreadBadge::default();
+        badge.update(Title(3));
+        badge.update(AppBadge(2));
+        badge.update(Notification);
+        badge.update(AcknowledgeNotification);
+        assert_eq!(badge.count(), 3);
+        badge.update(Title(0));
+        assert_eq!(badge.count(), 2);
+        badge.update(AppBadge(0));
+        assert_eq!(badge.count(), 0);
+    }
+
+    #[test]
+    fn notification_without_a_count_stays_visible_until_acknowledged() {
+        let mut badge = UnreadBadge::default();
+        badge.update(Notification);
+        badge.update(Title(0));
+        assert_eq!(badge.count(), 1);
+        badge.update(AcknowledgeNotification);
+        assert_eq!(badge.count(), 0);
+        badge.update(Notification);
+        badge.update(AppBadge(0));
+        assert_eq!(badge.count(), 0);
+    }
+}
 
 #[derive(Debug)]
 enum UserEvent {
@@ -471,8 +443,7 @@ enum UserEvent {
     Cli(Value, Instant, std::sync::mpsc::SyncSender<Value>),
     OpenChat,
     OpenInChat(String),
-    /// Unread count for the tray badge; 0 clears it.
-    Badge(u32),
+    Badge(UnreadUpdate),
     Notify {
         title: String,
         body: String,
@@ -722,10 +693,9 @@ impl Engine {
             })
             // Unread count straight from the document title, parsed in Rust.
             .with_document_title_changed_handler(move |title| {
-                let unread = parse_unread(&title);
-                if unread > 0 && !FOCUSED.load(Ordering::Relaxed) {
-                    let _ = proxy_for_title.send_event(UserEvent::Badge(unread.min(99)));
-                }
+                let _ = proxy_for_title.send_event(UserEvent::Badge(UnreadUpdate::Title(
+                    parse_unread(&title),
+                )));
             })
             .with_ipc_handler(move |request| {
                 let body = request.body();
@@ -744,11 +714,10 @@ impl Engine {
                     let title = parts.next().unwrap_or_default().to_string();
                     let text = parts.next().unwrap_or_default().to_string();
                     let _ = proxy_for_ipc.send_event(UserEvent::Notify { title, body: text });
-                } else if let Some(count) = body.strip_prefix("unread:") {
-                    let unread: u32 = count.trim().parse().unwrap_or(1).min(99);
-                    if unread > 0 && !FOCUSED.load(Ordering::Relaxed) {
-                        let _ = proxy_for_ipc.send_event(UserEvent::Badge(unread));
-                    }
+                } else if let Some(count) =
+                    body.strip_prefix("unread:").and_then(|s| s.parse().ok())
+                {
+                    let _ = proxy_for_ipc.send_event(UserEvent::Badge(UnreadUpdate::AppBadge(count)));
                 }
             })
             .with_on_page_load_handler(move |event, url| {
@@ -928,7 +897,9 @@ fn run(
 ) {
     let mut webview = Some(webview);
     let mut window_painted = false;
-    let mut badge_count: u32 = 0;
+    let mut focused = false;
+    let mut unread_badge = UnreadBadge::default();
+    let mut displayed_badge = 0;
     let mut last_notification: Option<(String, Instant)> = None;
     let mut preferences_window: Option<(WebView, Window)> = None;
     let mut updater = UpdatePanel::default();
@@ -969,7 +940,7 @@ fn run(
                     *control_flow = ControlFlow::Exit;
                     return;
                 }
-                FOCUSED.store(false, Ordering::Relaxed);
+                focused = false;
                 persist_window_state(&window, &settings);
                 window.set_visible(false);
                 if let Some(webview) = &webview {
@@ -986,7 +957,7 @@ fn run(
                 window_id,
                 ..
             } if window_id == window.id() => {
-                FOCUSED.store(true, Ordering::Relaxed);
+                focused = true;
                 unfocused_since = None;
                 if trimmed {
                     trimmed = false;
@@ -994,23 +965,19 @@ fn run(
                         set_engine_memory_level(webview, false);
                     }
                 }
-                if badge_count > 0 {
-                    badge_count = 0;
-                    apply_badge(0, &tray, &window, &taskbar, &normal_tray_icon, &badge_tray_icon);
-                }
+                unread_badge.update(UnreadUpdate::AcknowledgeNotification);
             }
             Event::WindowEvent {
                 event: WindowEvent::Focused(false),
                 window_id,
                 ..
             } if window_id == window.id() => {
-                FOCUSED.store(false, Ordering::Relaxed);
+                focused = false;
                 if hidden_since.is_none() {
                     unfocused_since = Some(Instant::now());
                 }
             }
             Event::UserEvent(UserEvent::Show) => {
-                FOCUSED.store(true, Ordering::Relaxed);
                 hidden_since = None;
                 unfocused_since = None;
                 if webview.is_none() {
@@ -1027,20 +994,9 @@ fn run(
                 window.set_minimized(false);
                 window.set_visible(true);
                 window.set_focus();
-                if badge_count > 0 {
-                    badge_count = 0;
-                    apply_badge(0, &tray, &window, &taskbar, &normal_tray_icon, &badge_tray_icon);
-                }
             }
-            Event::UserEvent(UserEvent::Badge(unread)) => {
-                if unread > 0 && badge_count != unread {
-                    badge_count = unread;
-                    apply_badge(unread, &tray, &window, &taskbar, &normal_tray_icon, &badge_tray_icon);
-                    write_marker(&markers.badge, started.elapsed());
-                } else if unread == 0 && badge_count > 0 {
-                    badge_count = 0;
-                    apply_badge(0, &tray, &window, &taskbar, &normal_tray_icon, &badge_tray_icon);
-                }
+            Event::UserEvent(UserEvent::Badge(update)) => {
+                unread_badge.update(update);
             }
             Event::UserEvent(UserEvent::Notify { title, body }) => {
                 // Collapse duplicates raised by the page and the service worker.
@@ -1050,7 +1006,7 @@ fn run(
                     .is_some_and(|(last, at)| *last == key && at.elapsed() < Duration::from_secs(3));
                 last_notification = Some((key, Instant::now()));
 
-                let hidden = !FOCUSED.load(Ordering::Relaxed);
+                let hidden = !focused;
                 // The self-test hook raises a balloon even while focused so the
                 // tray path can be verified without touching the UI.
                 let self_test = std::env::var_os("CHATDESK_WEB_TEST_NOTIFY").is_some();
@@ -1063,12 +1019,11 @@ fn run(
                 if self_test || (hidden && !duplicate && !replay) {
                     shown = show_tray_balloon(&title, &body);
                 }
-                if hidden && badge_count == 0 {
-                    badge_count = 1;
-                    apply_badge(1, &tray, &window, &taskbar, &normal_tray_icon, &badge_tray_icon);
-                    write_marker(&markers.badge, started.elapsed());
+                if hidden && !duplicate {
+                    unread_badge.update(UnreadUpdate::Notification);
                 }
                 if let Some(path) = &markers.notify {
+                    let badge_count = unread_badge.count();
                     let _ = fs::write(
                         path,
                         format!("balloon={shown} hidden={hidden} badge={badge_count} title={title}\n"),
@@ -1284,6 +1239,22 @@ fn run(
                 return;
             }
             _ => {}
+        }
+
+        let badge_count = unread_badge.count();
+        if badge_count != displayed_badge {
+            displayed_badge = badge_count;
+            apply_badge(
+                badge_count,
+                &tray,
+                &window,
+                &taskbar,
+                &normal_tray_icon,
+                &badge_tray_icon,
+            );
+            if badge_count > 0 {
+                write_marker(&markers.badge, started.elapsed());
+            }
         }
 
         // Timers: drop caches after a stretch of being unfocused, and shut the
@@ -1719,6 +1690,17 @@ fn apply_badge(
         WINDOW_TITLE.to_string()
     };
     window.set_title(&title);
+    #[cfg(target_os = "linux")]
+    window.set_window_icon(Some(if on {
+        Icon::from_rgba(ICON_BADGE_32.to_vec(), ICON_SIZE, ICON_SIZE).expect("valid badge icon buffer")
+    } else {
+        app_icon()
+    }));
+    #[cfg(target_os = "macos")]
+    {
+        use tao::platform::macos::WindowExtMacOS;
+        window.set_badge_label(on.then(|| unread.to_string()));
+    }
     #[cfg(windows)]
     {
         let overlay = if on {
