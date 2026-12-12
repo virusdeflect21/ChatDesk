@@ -5,40 +5,37 @@
 
 Google Chat for **Linux, Windows, and macOS**, with a tray icon, custom themes, and a local terminal companion.
 
-[Downloads](https://github.com/virusdeflect21/ChatDesk/releases/latest) · [Changelog](CHANGELOG.md) · [Agent skill](.agents/skills/chatdesk-cli/SKILL.md)
+[Downloads](https://github.com/virusdeflect21/ChatDesk/releases) · [Changelog](CHANGELOG.md) · [Agent skill](.agents/skills/chatdesk-cli/SKILL.md)
 </div>
 
 ChatDesk is an unofficial Rust desktop client that wraps the ordinary Google Chat website in the system webview. Sign in with any personal or Workspace account that can use Google Chat in the webview. Your organization may restrict sign-in. The desktop app and the CLI both use the signed-in web session.
 
 ## Install the desktop app
 
-ChatDesk is available for **Linux (x64), Windows (x64), and macOS (Apple silicon)**. Download your platform's build from [GitHub Releases](https://github.com/virusdeflect21/ChatDesk/releases/latest).
+**v0.3.4 is a Windows-only release.** Linux, macOS, and the CLI remain on [v0.3.3](https://github.com/virusdeflect21/ChatDesk/releases/tag/v0.3.3).
 
 | Platform | Download | Requirements |
 |---|---|---|
-| Windows 10/11, x64 | `ChatDesk-vX.Y.Z-windows-x64.exe` | [Microsoft Edge WebView2 Evergreen Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) |
-| Linux, x64 | `ChatDesk-vX.Y.Z-linux-x64.tar.gz` | GTK 3, WebKitGTK 4.1, and Ayatana AppIndicator. The release builds on Ubuntu 24.04. |
-| macOS, Apple silicon | `ChatDesk-vX.Y.Z-macos-arm64.tar.gz` | macOS with system WebKit |
+| Windows 10/11, x64 | [ChatDesk v0.3.4 EXE](https://github.com/virusdeflect21/ChatDesk/releases/download/v0.3.4/ChatDesk-v0.3.4-windows-x64.exe) | [Microsoft Edge WebView2 Evergreen Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) |
+| Linux, x64 | [ChatDesk v0.3.3 archive](https://github.com/virusdeflect21/ChatDesk/releases/download/v0.3.3/ChatDesk-v0.3.3-linux-x64.tar.gz) | GTK 3, WebKitGTK 4.1, and Ayatana AppIndicator. The release builds on Ubuntu 24.04. |
+| macOS, Apple silicon | [ChatDesk v0.3.3 archive](https://github.com/virusdeflect21/ChatDesk/releases/download/v0.3.3/ChatDesk-v0.3.3-macos-arm64.tar.gz) | macOS with system WebKit |
 
 Run the Windows executable directly. On Linux or macOS, extract the archive with `tar -xzf <downloaded-file>` and run `./chatdesk-web`. These binaries are unsigned. Verify the download came from the project's release page if your OS shows a trust prompt. Sign in inside ChatDesk. Replace the old executable when upgrading to keep your existing session and settings.
 
 ## Update ChatDesk and the CLI
 
-Install **v0.3.2** manually once to get the built-in updater. Starting with that version, ChatDesk checks for stable GitHub releases on startup. Open **Settings → Updates** and click **Install update** when a new version is available. The app verifies the download, replaces its executable in place, and restarts. Your profile and settings stay in the same data directory. Keep the app in a folder you can write to.
+On Windows, use **Updates** in **Settings** (v0.3.2 and later) or download the new executable above. The built-in updater verifies the download, replaces the executable, and restarts with your existing profile. Keep the app in a folder you can write to.
 
-```sh
-chatdesk-cli update --check
-chatdesk-cli update
-```
-
-The first command reports the available release. The second verifies the package and installs it globally through npm. Run the globally installed `chatdesk-cli` on subsequent invocations. If you use a pinned version via npx, change the URL to the new release to run it through npx. Desktop and CLI updates are independent.
+There are no Linux, macOS, or CLI updates in v0.3.4. Those update checkers may report a missing build because they check the latest release. To install on those platforms or reinstall the CLI, use the [v0.3.3 downloads](https://github.com/virusdeflect21/ChatDesk/releases/tag/v0.3.3).
 
 ## Using ChatDesk
 
 - Open **Settings** from the tray menu or press **Ctrl+,** on Windows/Linux or **⌘+,** on macOS while the Chat page has focus.
+- In v0.3.4 Settings, press **Ctrl+S** to apply changes or select **Revert edits** to discard unsaved changes.
 - **Compact Chat layout** hides recognized Home, discovery, and help shortcuts in the Google Chat sidebar. Turn it off to restore the default navigation. Google sign-in popups remain available. Chat popups stay in the current window, and external web links open in your browser.
 - **Balanced** keeps Chat running in the tray for notifications. On Windows it asks WebView2 to reduce memory use when hidden or unfocused. Linux and macOS leave cache management to their system webviews.
 - **Sleep after 30 seconds in tray** releases the Chat webview on all three platforms. Reopening or running a CLI command wakes it. Background notifications pause during sleep, so choose Balanced if you need them.
+- On Windows, pair **Sleep after 30 seconds in tray** with **Start hidden in tray** to start without loading Google Chat. Close Settings, then use **Sleep now (pause notifications)** in the tray menu to release the webview immediately without changing your saved memory mode.
 - Close the window to keep ChatDesk in the tray. Use **Quit ChatDesk** to exit. If no tray is available, closing the window exits. **Start at login** and **Start hidden in tray** are available from the tray menu.
 
 For Windows rendering problems, you can launch with `CHATDESK_WEB_SOFTWARE_RENDERING=1`. Existing `CHATDESK_WEB_DEEP_SLEEP` and `CHATDESK_WEB_TEARDOWN_SECS` environment overrides still work.
@@ -65,7 +62,7 @@ Choose **Google Chat**, **ASCII Heaven** for a terminal palette and mountain art
 | `accent` | Links and artwork |
 | `art` | Optional background artwork, up to 480 printable ASCII characters including line breaks |
 
-Use six-digit hex colors and a file smaller than 8 KiB. Click **Apply settings** to preview and save. Keep a copy of the theme file to share or reimport later. Styling applies to supported Google Chat elements.
+Use six-digit hex colors and a file smaller than 8 KiB. In v0.3.4, Settings previews valid custom colors as you edit and flags invalid values before saving. Click **Apply settings** to use the theme in Chat. Keep a copy of the theme file to share or reimport later. Styling applies to supported Google Chat elements.
 
 ## Install and use chatdesk-cli
 
@@ -74,13 +71,13 @@ The CLI needs Node.js 20+, the desktop app running on the same computer, and **A
 Run directly with **npx**:
 
 ```sh
-npx --package=https://github.com/virusdeflect21/ChatDesk/releases/download/v0.3.2/chatdesk-cli-0.3.2.tgz chatdesk-cli --help
+npx --package=https://github.com/virusdeflect21/ChatDesk/releases/download/v0.3.3/chatdesk-cli-0.3.3.tgz chatdesk-cli --help
 ```
 
 Or install globally with **npm**:
 
 ```sh
-npm install -g https://github.com/virusdeflect21/ChatDesk/releases/download/v0.3.2/chatdesk-cli-0.3.2.tgz
+npm install -g https://github.com/virusdeflect21/ChatDesk/releases/download/v0.3.3/chatdesk-cli-0.3.3.tgz
 ```
 
 Then use the CLI:
@@ -134,5 +131,15 @@ npm pack
 The desktop executable is under `target/release`. From a local checkout, try `node cli/chatdesk-cli.mjs --help` or run `npm install -g .` to install the CLI.
 
 ChatDesk stores profile and settings under `%LOCALAPPDATA%\ChatDeskWeb` on Windows, `${XDG_CONFIG_HOME:-~/.config}/ChatDeskWeb` on Linux, and `~/Library/Application Support/ChatDeskWeb` on macOS. **Reset app data** in the tray menu removes the locally saved session and settings. To uninstall, disable **Start at login**, quit the app, and remove the executable. Use `npm uninstall -g chatdesk-cli` to remove the CLI.
+
+## Measure Windows tray memory
+
+Quit ChatDesk and disable **Start at login** before testing. From this checkout, run the same command for each executable, changing only its path:
+
+```powershell
+.\scripts\measure-windows-memory.ps1 -Exe 'C:\path\to\ChatDesk.exe' -Memory Sleep -Hidden
+```
+
+Compare `PrivateMiB`, the sum of private bytes for ChatDesk and its WebView2 processes. Summed working set can count shared pages more than once. The script uses a temporary profile and a blank test page, so this measures hidden startup and tray sleep, not RAM use in signed-in Google Chat.
 
 [MIT License](LICENSE)

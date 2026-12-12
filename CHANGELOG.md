@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.3.4
+
+**Windows x64 only.** Linux, macOS, and the CLI remain available in [v0.3.3](https://github.com/virusdeflect21/ChatDesk/releases/tag/v0.3.3).
+
+- Starting hidden in Sleep mode now leaves the Google Chat webview unloaded until you open the window or use the enabled CLI. Balanced still keeps background notifications running.
+- **Sleep now (pause notifications)** in the tray releases the webview immediately without changing the saved memory mode. Reopen ChatDesk to resume notifications.
+- Settings adds **Ctrl+S** to apply, **Revert edits** for unsaved changes, a live custom-theme color sample, and clearer memory-mode descriptions.
+
 ## v0.3.3
 
 - Right-click in the Google Chat composer to open the system editing menu for Paste, Cut, Copy, and more.

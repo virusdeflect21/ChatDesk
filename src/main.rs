@@ -8,6 +8,7 @@
 
 mod appearance;
 mod automation;
+mod memory;
 mod update;
 
 use serde_json::{json, Value};
@@ -344,8 +345,6 @@ fn browser_args() -> String {
     args
 }
 
-const DEFAULT_TEARDOWN_SECS: u64 = 30;
-
 /// Google Chat re-raises notifications for already-pending messages right
 /// after it loads. Anything arriving this soon after a load is not ballooned.
 const NOTIFY_GRACE_SECS: u64 = 20;
@@ -437,6 +436,7 @@ mod unread_badge_tests {
 #[derive(Debug)]
 enum UserEvent {
     Show,
+    SleepNow,
     Settings,
     SettingsReady,
     SavePreferences(Value),
@@ -561,11 +561,19 @@ fn main() -> Result<()> {
         zoom: settings.zoom,
     };
 
-    let webview = match engine.build(&window, window.is_visible()) {
-        Ok(webview) => webview,
-        Err(err) => {
-            fatal(&format!("ChatDesk could not start its system webview. See the README for platform dependencies.\n\n{err}"));
-            return Ok(());
+    let start_hidden = settings.start_hidden && tray.borrow().is_some();
+    let memory = memory::MemoryPolicy::from_environment();
+    let webview = if memory.defer_startup(start_hidden, settings.preferences["memory"] == "sleep") {
+        // In sleeping tray mode, do not start the renderer just to close it.
+        // The same disk profile is used when the user (or allowed CLI) wakes it.
+        None
+    } else {
+        match engine.build(&window, !start_hidden) {
+            Ok(webview) => Some(webview),
+            Err(err) => {
+                fatal(&format!("ChatDesk could not start its system webview. See the README for platform dependencies.\n\n{err}"));
+                return Ok(());
+            }
         }
     };
 
@@ -592,7 +600,6 @@ fn main() -> Result<()> {
     };
 
     let _ = proxy.send_event(UserEvent::CheckUpdates);
-    let start_hidden = settings.start_hidden && tray.borrow().is_some();
     run(
         event_loop,
         window,
@@ -606,6 +613,7 @@ fn main() -> Result<()> {
         Rc::new(RefCell::new(settings)),
         menu_handles,
         start_hidden,
+        memory,
         stop_flag,
         Timings {
             window: marker_path("CHATDESK_WEB_WINDOW_MARKER"),
@@ -844,19 +852,6 @@ fn settings_window(
     Ok((view, window))
 }
 
-fn teardown_delay(settings: &Settings) -> Option<Duration> {
-    let sleep = std::env::var_os("CHATDESK_WEB_DEEP_SLEEP")
-        .map_or_else(|| settings.preferences["memory"] == "sleep", |v| v != "0");
-    if !sleep {
-        return None;
-    }
-    let secs = std::env::var("CHATDESK_WEB_TEARDOWN_SECS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(DEFAULT_TEARDOWN_SECS);
-    Some(Duration::from_secs(secs.min(86_400)))
-}
-
 #[derive(Default)]
 struct UpdatePanel {
     status: String,
@@ -883,7 +878,7 @@ fn run(
     mut event_loop: tao::event_loop::EventLoop<UserEvent>,
     window: Window,
     mut engine: Engine,
-    webview: WebView,
+    mut webview: Option<WebView>,
     tray: Rc<RefCell<Option<TrayIcon>>>,
     taskbar: Taskbar,
     normal_tray_icon: tray_icon::Icon,
@@ -892,10 +887,10 @@ fn run(
     settings: Rc<RefCell<Settings>>,
     menu: MenuHandles,
     start_hidden: bool,
+    memory: memory::MemoryPolicy,
     stop_flag: Arc<AtomicBool>,
     markers: Timings,
 ) {
-    let mut webview = Some(webview);
     let mut window_painted = false;
     let mut focused = false;
     let mut unread_badge = UnreadBadge::default();
@@ -906,6 +901,9 @@ fn run(
     let idle_trim_after = Duration::from_secs(IDLE_TRIM_SECS);
     // When the window was closed to the tray (engine shutdown pending).
     let mut hidden_since: Option<Instant> = None;
+    // A tray-only sleep never changes the user's saved memory setting.
+    let mut manual_sleep = false;
+    let mut cli_awake_until: Option<Instant> = None;
     // When the visible window lost focus (cache trim pending).
     let mut unfocused_since: Option<Instant> = None;
     // Whether the engine is currently at MemoryUsageLevel::Low.
@@ -919,8 +917,8 @@ fn run(
             let _ = webview.set_visible(false);
             set_engine_memory_level(webview, true);
         }
-        trimmed = true;
-        hidden_since = Some(Instant::now());
+        trimmed = webview.is_some();
+        hidden_since = webview.as_ref().map(|_| Instant::now());
     }
 
     event_loop.run_return(move |event, target, control_flow| {
@@ -951,6 +949,7 @@ fn run(
                 trimmed = true;
                 unfocused_since = None;
                 hidden_since = Some(Instant::now());
+                cli_awake_until = None;
             }
             Event::WindowEvent {
                 event: WindowEvent::Focused(true),
@@ -973,17 +972,37 @@ fn run(
                 ..
             } if window_id == window.id() => {
                 focused = false;
-                if hidden_since.is_none() {
+                if hidden_since.is_none() && webview.is_some() && !trimmed {
                     unfocused_since = Some(Instant::now());
                 }
             }
+            Event::UserEvent(UserEvent::SleepNow)
+                if tray.borrow().is_some() && preferences_window.is_none() =>
+            {
+                if window.is_visible() {
+                    persist_window_state(&window, &settings);
+                    window.set_visible(false);
+                }
+                focused = false;
+                manual_sleep = true;
+                hidden_since = None;
+                cli_awake_until = None;
+                unfocused_since = None;
+                unload_engine(&mut webview);
+                trimmed = false;
+            }
             Event::UserEvent(UserEvent::Show) => {
+                manual_sleep = false;
+                cli_awake_until = None;
                 hidden_since = None;
                 unfocused_since = None;
                 if webview.is_none() {
                     match engine.build(&window, true) {
                         Ok(rebuilt) => webview = Some(rebuilt),
-                        Err(err) => fatal(&format!("Could not restart the web engine: {err}")),
+                        Err(err) => {
+                            fatal(&format!("Could not restart the web engine: {err}"));
+                            return;
+                        }
                     }
                 }
                 if let Some(webview) = &webview {
@@ -1038,6 +1057,7 @@ fn run(
             }
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
                 preferences_window.take();
+                menu.sleep.set_enabled(true);
             }
             Event::UserEvent(UserEvent::Settings | UserEvent::OpenUpdates) => {
                 if matches!(event, Event::UserEvent(UserEvent::OpenUpdates)) && !updater.busy && updater.release.is_none() {
@@ -1047,7 +1067,10 @@ fn run(
                     window.set_focus();
                 } else {
                     match settings_window(target, engine.proxy.clone()) {
-                        Ok(view) => preferences_window = Some(view),
+                        Ok(view) => {
+                            preferences_window = Some(view);
+                            menu.sleep.set_enabled(false);
+                        }
                         Err(err) => eprintln!("Cannot open ChatDesk Settings: {err}"),
                     }
                 }
@@ -1070,8 +1093,28 @@ fn run(
                         if let Some(webview) = &webview {
                             next.apply_appearance(webview);
                         }
+                        let start_hidden_engine = webview.is_none()
+                            && !manual_sleep
+                            && !window.is_visible()
+                            && !memory.defer_startup(true, next.preferences["memory"] == "sleep");
                         *settings.borrow_mut() = next;
-                        "Settings applied."
+                        if start_hidden_engine {
+                            match engine.build(&window, false) {
+                                Ok(rebuilt) => {
+                                    set_engine_memory_level(&rebuilt, true);
+                                    webview = Some(rebuilt);
+                                    hidden_since = Some(Instant::now());
+                                    trimmed = true;
+                                    "Settings applied."
+                                }
+                                Err(err) => {
+                                    eprintln!("Cannot wake ChatDesk for notifications: {err}");
+                                    "Settings saved, but Chat could not start. Try Show Google Chat."
+                                }
+                            }
+                        } else {
+                            "Settings applied."
+                        }
                     };
                     let _ = view.evaluate_script(&format!("el('status').textContent = {}", json!(status)));
                 }
@@ -1080,11 +1123,24 @@ fn run(
                 if Instant::now() >= deadline || !CLI_ENABLED.load(Ordering::Acquire) {
                     let _ = reply.send(json!({"error":"CLI request expired or is disabled."}));
                 } else if let Some(script) = automation::script(&data) {
-                    if hidden_since.is_some() || !window.is_visible() {
-                        hidden_since = Some(Instant::now());
+                    let was_hidden = !window.is_visible();
+                    if was_hidden {
+                        let now = Instant::now();
+                        hidden_since = Some(now);
+                        // Leave enough time to load and to answer an opted-in CLI
+                        // request, even with an aggressive teardown override.
+                        cli_awake_until = Some(now + memory::CLI_WAKE_GRACE);
                     }
                     if webview.is_none() {
-                        webview = engine.build(&window, false).ok();
+                        webview = engine.build(&window, !was_hidden).ok();
+                        if was_hidden {
+                            if let Some(view) = &webview {
+                                set_engine_memory_level(view, true);
+                                trimmed = true;
+                            } else {
+                                hidden_since = None;
+                            }
+                        }
                     }
                     if !CHAT_LOADED.load(Ordering::Acquire) {
                         let _ = reply.send(json!({"error":"Chat is loading or needs sign-in. Run status again after Chat loads."}));
@@ -1277,17 +1333,13 @@ fn run(
             }
         }
 
-        if let (Some(since), Some(delay)) = (hidden_since, teardown_delay(&settings.borrow())) {
-            let due = since + delay;
+        let sleep_selected = settings.borrow().preferences["memory"] == "sleep";
+        if let Some(due) = memory.deadline(hidden_since, sleep_selected, manual_sleep, cli_awake_until) {
             if now >= due {
                 hidden_since = None;
-                CHAT_LOADED.store(false, Ordering::Release);
-                if webview.take().is_some() {
-                    // Dropping the WebView closes its controller; with no
-                    // controller left, the msedgewebview2 process tree exits.
-                    #[cfg(windows)]
-                    trim_own_working_set();
-                }
+                cli_awake_until = None;
+                unload_engine(&mut webview);
+                trimmed = false;
             } else {
                 wake = Some(wake.map_or(due, |w| w.min(due)));
             }
@@ -1298,6 +1350,16 @@ fn run(
             None => ControlFlow::Wait,
         };
     });
+}
+
+fn unload_engine(webview: &mut Option<WebView>) {
+    CHAT_LOADED.store(false, Ordering::Release);
+    if let Some(view) = webview.take() {
+        // Closing the last controller lets its WebView2 processes exit.
+        drop(view);
+        #[cfg(windows)]
+        trim_own_working_set();
+    }
 }
 
 /// Opens a waitable handle to the WebView2 browser process behind this
@@ -1412,6 +1474,7 @@ fn ico_bytes(rgba: &[u8], size: u32) -> Vec<u8> {
 
 /// Tray menu items whose checked state is toggled at runtime.
 struct MenuHandles {
+    sleep: MenuItem,
     launch: Rc<CheckMenuItem>,
     hidden: Rc<CheckMenuItem>,
     updates: MenuItem,
@@ -1421,6 +1484,7 @@ fn build_menu(settings: &Settings) -> Result<(Menu, MenuHandles)> {
     let accel = || None::<tray_icon::menu::accelerator::Accelerator>;
     let show = MenuItem::with_id("show", "Show Google Chat", true, accel());
     let settings_item = MenuItem::with_id("settings", "Settings", true, accel());
+    let sleep = MenuItem::with_id("sleep", "Sleep now (pause notifications)", true, accel());
     let back = MenuItem::with_id("back", "Back", true, accel());
     let forward = MenuItem::with_id("fwd", "Forward", true, accel());
     let reload = MenuItem::with_id("reload", "Reload", true, accel());
@@ -1449,6 +1513,7 @@ fn build_menu(settings: &Settings) -> Result<(Menu, MenuHandles)> {
     let menu = Menu::with_items(&[
         &show,
         &settings_item,
+        &sleep,
         &PredefinedMenuItem::separator(),
         &back,
         &forward,
@@ -1468,7 +1533,7 @@ fn build_menu(settings: &Settings) -> Result<(Menu, MenuHandles)> {
         &PredefinedMenuItem::separator(),
         &quit,
     ])?;
-    Ok((menu, MenuHandles { launch, hidden, updates }))
+    Ok((menu, MenuHandles { sleep, launch, hidden, updates }))
 }
 
 /// Wires the tray menu and click handlers to the event loop.
@@ -1478,6 +1543,7 @@ fn install_tray_handlers(proxy: &EventLoopProxy<UserEvent>) {
         let message = match event.id().as_ref() {
             "show" => UserEvent::Show,
             "settings" => UserEvent::Settings,
+            "sleep" => UserEvent::SleepNow,
             "back" => UserEvent::Nav("history.back()"),
             "fwd" => UserEvent::Nav("history.forward()"),
             "reload" => UserEvent::Nav("location.reload()"),

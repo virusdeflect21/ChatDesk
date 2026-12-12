@@ -1,131 +1,84 @@
-name: release
+name: Windows release
 
 on:
   push:
     tags: ["v*"]
-    branches: [main]
-    paths: [Cargo.toml, .github/workflows/release.yml]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: true
+  group: windows-release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  prepare:
-    runs-on: ubuntu-24.04
-    outputs:
-      tag: ${{ steps.version.outputs.tag }}
-    steps:
-      - uses: actions/checkout@v4
-      - id: version
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          tag="v$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml)"
-          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          if [[ "$GITHUB_REF_TYPE" == "tag" && "$GITHUB_REF_NAME" != "$tag" ]]; then
-            echo "The tag must match Cargo.toml." >&2
-            exit 1
-          fi
-          if [[ "$GITHUB_REF_TYPE" != "tag" && "$GITHUB_REF_NAME" != "main" ]]; then
-            echo "Run releases from the main branch or a version tag." >&2
-            exit 1
-          fi
-          if ! git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
-            echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          elif gh release view "$tag" --json isDraft --jq '.isDraft' | grep -qx false; then
-            echo "$tag is already published."
-          elif [[ "$GITHUB_REF_TYPE" == tag ]]; then
-            echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          else
-            echo "Run the build against the existing $tag ref." >&2
-            exit 1
-          fi
-
   build:
-    needs: prepare
-    if: needs.prepare.outputs.tag != ''
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            platform: windows-x64
-          - os: ubuntu-24.04
-            platform: linux-x64
-          - os: macos-26
-            platform: macos-arm64
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install Linux build dependencies
-        if: runner.os == 'Linux'
+      - name: Verify release tag and extract notes
+        shell: pwsh
         run: |
-          sudo apt-get update
-          sudo apt-get install -y pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
+          $match = Select-String -Path Cargo.toml -Pattern '^version = "([0-9]+\.[0-9]+\.[0-9]+)"$'
+          if (@($match).Count -ne 1) { throw "Expected one Cargo package version." }
+          $tag = 'v' + $match.Matches[0].Groups[1].Value
+          if ($env:GITHUB_REF_TYPE -ne 'tag' -or $env:GITHUB_REF_NAME -cne $tag) {
+            throw "Run releases from the matching version tag ($tag)."
+          }
+          $notes = @(Get-Content CHANGELOG.md | Select-String -Pattern '^##(?: |$)' -Context 0,0)
+          $heading = $notes | Where-Object { $_.Line -ceq "## $tag" } | Select-Object -First 1
+          if (!$heading) { throw "Missing changelog heading: ## $tag" }
+          $lines = @(Get-Content CHANGELOG.md)
+          $body = @(
+            for ($i = $heading.LineNumber; $i -lt $lines.Count; $i++) {
+              if ($lines[$i] -match '^##(?: |$)') { break }
+              $lines[$i]
+            }
+          )
+          if ([string]::IsNullOrWhiteSpace(($body -join "`n"))) { throw "Release notes are empty." }
+          New-Item -ItemType Directory -Path dist | Out-Null
+          $body | Set-Content -Encoding utf8 dist/release-notes.md
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
       - run: npm test
-      - run: cargo test --locked --bin chatdesk-web
-      - run: cargo build --release --locked
-      - name: Stage desktop build
-        shell: bash
-        env:
-          TAG: ${{ needs.prepare.outputs.tag }}
-          PLATFORM: ${{ matrix.platform }}
+      - run: cargo test --locked --target x86_64-pc-windows-msvc --bin chatdesk-web
+      - run: cargo build --release --locked --target x86_64-pc-windows-msvc --bin chatdesk-web
+      - name: Stage Windows build
+        shell: pwsh
         run: |
-          mkdir dist
-          case "$PLATFORM" in
-            windows-x64) cp target/release/chatdesk-web.exe "dist/ChatDesk-$TAG-$PLATFORM.exe" ;;
-            *) tar -czf "dist/ChatDesk-$TAG-$PLATFORM.tar.gz" -C target/release chatdesk-web ;;
-          esac
+          $target = "dist/ChatDesk-${env:GITHUB_REF_NAME}-windows-x64.exe"
+          Copy-Item target/x86_64-pc-windows-msvc/release/chatdesk-web.exe $target
+          $sha = (Get-FileHash $target -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$sha  $(Split-Path $target -Leaf)" | Set-Content -Encoding ascii "$target.sha256"
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.platform }}
+          name: windows-x64
           path: dist
           if-no-files-found: error
 
   publish:
-    needs: [prepare, build]
+    needs: build
     runs-on: ubuntu-24.04
     permissions:
       contents: write
-    env:
-      TAG: ${{ needs.prepare.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
       - uses: actions/download-artifact@v4
         with:
+          name: windows-x64
           path: dist
-          merge-multiple: true
-      - name: Pack CLI and extract release notes
-        run: |
-          node -e 'if ("v" + require("./package.json").version !== process.env.TAG) process.exit(1)'
-          npm pack --pack-destination dist
-          awk -v tag="## $TAG" '$0 == tag {on=1; next} /^## / && on {exit} on {print}' CHANGELOG.md > release-notes.md
-          test -s release-notes.md
-      - name: Publish GitHub release
+      - name: Publish Windows release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ env.TAG }}
-          target_commitish: ${{ github.sha }}
-          name: ChatDesk ${{ env.TAG }}
-          body_path: release-notes.md
+          tag_name: ${{ github.ref_name }}
+          name: ChatDesk ${{ github.ref_name }}
+          body_path: dist/release-notes.md
           fail_on_unmatched_files: true
           files: |
-            dist/ChatDesk-${{ env.TAG }}-windows-x64.exe
-            dist/ChatDesk-${{ env.TAG }}-linux-x64.tar.gz
-            dist/ChatDesk-${{ env.TAG }}-macos-arm64.tar.gz
-            dist/chatdesk-cli-*.tgz
+            dist/ChatDesk-${{ github.ref_name }}-windows-x64.exe
+            dist/ChatDesk-${{ github.ref_name }}-windows-x64.exe.sha256
